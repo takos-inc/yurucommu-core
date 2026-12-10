@@ -219,7 +219,7 @@ ap.get("/nodeinfo/2.1", async (c) => {
       // Real running version (build-injected env, else the in-sync default
       // constant) instead of a hardcoded literal that silently goes stale.
       version: c.env.YURUCOMMU_SOFTWARE_VERSION || YURUCOMMU_VERSION,
-      repository: "https://github.com/tako0614/yurucommu",
+      repository: "https://github.com/takos-inc/yurucommu",
     },
     ...(await nodeinfoCommon(c)),
   });

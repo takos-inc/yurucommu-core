@@ -15,6 +15,7 @@ import {
   type ParsedNotificationPusherSetRequest,
   type SocialNotificationProduct,
 } from "./notification-pusher-contract.ts";
+import { chunkForInClause } from "./chunk.ts";
 import { generateId } from "./oauth-utils.ts";
 
 export const MAX_NOTIFICATION_PUSHERS_PER_PRODUCT = 16;
@@ -402,9 +403,11 @@ async function enforcePusherQuota(
     evict.add(row.id);
   }
   if (evict.size > 0) {
-    await db
-      .delete(notificationPushers)
-      .where(inArray(notificationPushers.id, [...evict]));
+    for (const chunk of chunkForInClause([...evict])) {
+      await db
+        .delete(notificationPushers)
+        .where(inArray(notificationPushers.id, chunk));
+    }
   }
 }
 

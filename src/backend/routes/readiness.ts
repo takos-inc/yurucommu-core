@@ -196,7 +196,7 @@ export function mountReadinessRoutes(
     // report path), and always emit a future `Expires`.
     const contact =
       (c.env as { SECURITY_CONTACT?: string }).SECURITY_CONTACT?.trim() ||
-      "https://github.com/tako0614/yurucommu/security/advisories/new";
+      "https://github.com/takos-inc/yurucommu/security/advisories/new";
     // Kept ~1 year out (recomputed per request, cached 1h) — well within the
     // RFC's "less than a year" recommendation and never stale.
     const expires = new Date(
@@ -205,7 +205,7 @@ export function mountReadinessRoutes(
     const lines = [
       `Contact: ${contact}`,
       `Expires: ${expires}`,
-      "Policy: https://github.com/tako0614/yurucommu/security/policy",
+      "Policy: https://github.com/takos-inc/yurucommu/security/policy",
       "Preferred-Languages: en, ja",
       "",
     ];

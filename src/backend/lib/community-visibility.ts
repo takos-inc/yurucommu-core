@@ -142,17 +142,25 @@ export async function canViewerReadObject(
     return true;
   }
 
-  // Resolve local lifecycle + visibility in one query. Unknown IDs are left to
-  // the caller's ordinary visibility rules (they may name a remote audience),
-  // while any known soft-deleted local community fails closed.
-  const communityRows = await db
-    .select({
-      apId: communities.apId,
-      visibility: communities.visibility,
-      deletedAt: communities.deletedAt,
-    })
-    .from(communities)
-    .where(inArray(communities.apId, communityIds));
+  // Resolve local lifecycle + visibility in D1-safe IN chunks. Unknown IDs are
+  // left to the caller's ordinary visibility rules (they may name a remote
+  // audience), while any known soft-deleted local community fails closed.
+  const communityRows: Array<{
+    apId: string;
+    visibility: string;
+    deletedAt: string | null;
+  }> = [];
+  for (const chunk of chunkForInClause(communityIds)) {
+    const rows = await db
+      .select({
+        apId: communities.apId,
+        visibility: communities.visibility,
+        deletedAt: communities.deletedAt,
+      })
+      .from(communities)
+      .where(inArray(communities.apId, chunk));
+    communityRows.push(...rows);
+  }
 
   if (communityRows.some((row) => row.deletedAt !== null)) return false;
 
@@ -174,17 +182,21 @@ export async function canViewerReadObject(
   if (!viewerApId) return false;
 
   const privateApIds = privateRows.map((r) => r.apId);
-  const membership = await db
-    .select({ communityApId: communityMembers.communityApId })
-    .from(communityMembers)
-    .where(
-      and(
-        inArray(communityMembers.communityApId, privateApIds),
-        eq(communityMembers.actorApId, viewerApId),
-      ),
-    )
-    .limit(1)
-    .get();
+  let membership: { communityApId: string } | undefined;
+  for (const chunk of chunkForInClause(privateApIds)) {
+    membership = await db
+      .select({ communityApId: communityMembers.communityApId })
+      .from(communityMembers)
+      .where(
+        and(
+          inArray(communityMembers.communityApId, chunk),
+          eq(communityMembers.actorApId, viewerApId),
+        ),
+      )
+      .limit(1)
+      .get();
+    if (membership) break;
+  }
 
   if (!membership) return false;
   onAllowed?.({

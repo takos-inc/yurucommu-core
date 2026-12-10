@@ -47,6 +47,7 @@ import { logger } from "../../lib/logger.ts";
 import { excludeModeratedActors } from "../../lib/feed-exclude.ts";
 import { isActorBlockedStrict } from "../../lib/blocklist.ts";
 import { activityDeleteCascadeStatements } from "../../lib/activity-delete-cascade.ts";
+import { chunkForInClause } from "../../lib/chunk.ts";
 import { setPostLike } from "../../lib/post-like-mutation.ts";
 import { prepareDeliveryFanoutJob } from "../../lib/delivery/fanout-outbox.ts";
 
@@ -668,48 +669,57 @@ posts.get("/bookmarks", async (c) => {
     communityReadable.has(b.object.apId),
   );
 
-  // Batch-load author info to avoid N+1 queries
+  // Batch-load author info in D1-safe IN chunks to avoid N+1 queries and stay
+  // below D1's 100-bound-parameter cap.
   const authorApIds = [
     ...new Set(bookmarkRows.map((b) => b.object.attributedTo)),
   ];
-  const [localActors, cachedActors] = await Promise.all([
-    db
-      .select({
-        apId: actors.apId,
-        preferredUsername: actors.preferredUsername,
-        name: actors.name,
-        iconUrl: actors.iconUrl,
-      })
-      .from(actors)
-      .where(inArray(actors.apId, authorApIds)),
-    db
-      .select({
-        apId: actorCache.apId,
-        preferredUsername: actorCache.preferredUsername,
-        name: actorCache.name,
-        iconUrl: actorCache.iconUrl,
-      })
-      .from(actorCache)
-      .where(inArray(actorCache.apId, authorApIds)),
-  ]);
+  const actorMap = new Map<
+    string,
+    {
+      apId: string;
+      preferredUsername: string | null;
+      name: string | null;
+      iconUrl: string | null;
+    }
+  >();
+  for (const chunk of chunkForInClause(authorApIds)) {
+    const [localActors, cachedActors] = await Promise.all([
+      db
+        .select({
+          apId: actors.apId,
+          preferredUsername: actors.preferredUsername,
+          name: actors.name,
+          iconUrl: actors.iconUrl,
+        })
+        .from(actors)
+        .where(inArray(actors.apId, chunk)),
+      db
+        .select({
+          apId: actorCache.apId,
+          preferredUsername: actorCache.preferredUsername,
+          name: actorCache.name,
+          iconUrl: actorCache.iconUrl,
+        })
+        .from(actorCache)
+        .where(inArray(actorCache.apId, chunk)),
+    ]);
+    for (const a of cachedActors) actorMap.set(a.apId, a);
+    for (const a of localActors) actorMap.set(a.apId, a);
+  }
 
-  const actorMap = new Map([
-    ...cachedActors.map((a) => [a.apId, a] as const),
-    ...localActors.map((a) => [a.apId, a] as const),
-  ]);
-
-  // Batch-load likes for all bookmarked posts
+  // Batch-load likes for all bookmarked posts in D1-safe IN chunks
   const postApIds = bookmarkRows.map((b) => b.object.apId);
-  const likeRows = await db
-    .select({ objectApId: likes.objectApId })
-    .from(likes)
-    .where(
-      and(
-        eq(likes.actorApId, actor.ap_id),
-        inArray(likes.objectApId, postApIds),
-      ),
-    );
-  const likedPostIds = new Set(likeRows.map((l) => l.objectApId));
+  const likedPostIds = new Set<string>();
+  for (const chunk of chunkForInClause(postApIds)) {
+    const likeRows = await db
+      .select({ objectApId: likes.objectApId })
+      .from(likes)
+      .where(
+        and(eq(likes.actorApId, actor.ap_id), inArray(likes.objectApId, chunk)),
+      );
+    for (const l of likeRows) likedPostIds.add(l.objectApId);
+  }
 
   const result = bookmarkRows.map((b) => {
     const obj = b.object;

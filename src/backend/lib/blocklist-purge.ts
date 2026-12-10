@@ -86,26 +86,28 @@ async function purgeObjects(
   media?: ObjectStore,
 ): Promise<void> {
   if (apIds.length === 0) return;
-  const parentRows = await db
-    .selectDistinct({ apId: objects.inReplyTo })
-    .from(objects)
-    .where(and(inArray(objects.apId, apIds), isNotNull(objects.inReplyTo)));
-  const parentApIds = parentRows.flatMap((row) =>
-    typeof row.apId === "string" ? [row.apId] : [],
-  );
   const mediaKeys = await deleteObjectsCascade(db, apIds, media);
   for (const chunk of chunkForInClause(apIds)) {
+    const parentRows = await db
+      .selectDistinct({ apId: objects.inReplyTo })
+      .from(objects)
+      .where(and(inArray(objects.apId, chunk), isNotNull(objects.inReplyTo)));
+    const parentApIds = parentRows.flatMap((row) =>
+      typeof row.apId === "string" ? [row.apId] : [],
+    );
     // Co-commit the authored-object delete with an exact recomputation of every
     // surviving parent touched by this page. A retry can therefore never see a
     // deleted reply whose contribution remains stranded in reply_count.
     await runBatch(db, [
       db.delete(objects).where(inArray(objects.apId, chunk)),
-      db
-        .update(objects)
-        .set({
-          replyCount: sql`(SELECT COUNT(*) FROM ${objects} AS retained_reply WHERE retained_reply.in_reply_to = ${objects.apId})`,
-        })
-        .where(inArray(objects.apId, parentApIds)),
+      ...chunkForInClause(parentApIds).map((parentChunk) =>
+        db
+          .update(objects)
+          .set({
+            replyCount: sql`(SELECT COUNT(*) FROM ${objects} AS retained_reply WHERE retained_reply.in_reply_to = ${objects.apId})`,
+          })
+          .where(inArray(objects.apId, parentChunk)),
+      ),
     ]);
   }
   await purgeMediaBlobs(db, media, mediaKeys);

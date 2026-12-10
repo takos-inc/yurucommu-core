@@ -26,7 +26,9 @@ test("security.txt is RFC 9116 compliant (real Contact, future Expires, non-circ
   const fields = parseFields(body);
 
   // Contact is REQUIRED and must be a usable channel — never the .invalid stub.
-  expect(fields.Contact).toBeTruthy();
+  expect(fields.Contact).toBe(
+    "https://github.com/takos-inc/yurucommu/security/advisories/new",
+  );
   expect(fields.Contact).not.toContain(".invalid");
 
   // Expires is REQUIRED and must be a future ISO 8601 instant.
@@ -36,6 +38,9 @@ test("security.txt is RFC 9116 compliant (real Contact, future Expires, non-circ
   expect(expiresMs).toBeGreaterThan(Date.now());
 
   // Policy must not point circularly back at security.txt itself.
+  expect(fields.Policy).toBe(
+    "https://github.com/takos-inc/yurucommu/security/policy",
+  );
   expect(fields.Policy ?? "").not.toContain("/.well-known/security.txt");
 });
 

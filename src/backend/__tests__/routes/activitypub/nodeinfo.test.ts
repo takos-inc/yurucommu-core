@@ -90,7 +90,7 @@ test("nodeinfo 2.1 returns required schema fields", async () => {
   );
   const body = (await res.json()) as {
     version: string;
-    software: { name: string; version: string };
+    software: { name: string; version: string; repository?: string };
     protocols: string[];
     services: { inbound: string[]; outbound: string[] };
     usage: {
@@ -110,6 +110,9 @@ test("nodeinfo 2.1 returns required schema fields", async () => {
   expect(body.software.name).toEqual("yurucommu");
   // Falls back to the in-sync default constant when no build version env set.
   expect(body.software.version).toEqual("2.0.0");
+  expect(body.software.repository).toEqual(
+    "https://github.com/takos-inc/yurucommu",
+  );
   expect(body.protocols).toEqual(["activitypub"]);
   expect(body.services).toEqual({ inbound: [], outbound: [] });
   expect(body.usage.users.total).toEqual(1);

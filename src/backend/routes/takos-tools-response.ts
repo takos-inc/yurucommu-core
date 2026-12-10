@@ -10,6 +10,7 @@ import type { Database } from "../../db/index.ts";
 import { actors, bookmarks, follows, likes } from "../../db/index.ts";
 import { formatUsername, parseLimit, safeJsonParse } from "../lib/ap-ids.ts";
 import { operatorActorNotBlockedSql } from "../lib/blocklist.ts";
+import { chunkForInClause } from "../lib/chunk.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -171,8 +172,13 @@ export async function fetchFollowList(
   );
   if (relatedIds.length === 0) return [];
 
-  return db
-    .select(ACTOR_SUMMARY_COLUMNS)
-    .from(actors)
-    .where(inArray(actors.apId, relatedIds));
+  const rows: ActorSummary[] = [];
+  for (const chunk of chunkForInClause(relatedIds)) {
+    const page = await db
+      .select(ACTOR_SUMMARY_COLUMNS)
+      .from(actors)
+      .where(inArray(actors.apId, chunk));
+    rows.push(...page);
+  }
+  return rows;
 }

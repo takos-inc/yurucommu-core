@@ -11,6 +11,7 @@ import {
   canViewerReadObject,
   communityReadableApIds,
 } from "../../lib/community-visibility.ts";
+import { createTestDb } from "../helpers/d1-semantics.ts";
 
 // The batched community read-gate (communityReadableApIds) replaced a per-row
 // canViewerReadObject loop on the notifications / bookmarks / replies pages.
@@ -134,4 +135,29 @@ test("communityReadableApIds: empty input and all-non-community pages", async ()
   const objs = [obj("a", null), obj("b", null)];
   const all = await communityReadableApIds(db, objs, viewer);
   expect([...all].sort()).toEqual(["a", "b"]);
+});
+
+test("canViewerReadObject chunks >100 audience entries to stay under D1 bound-parameter limits", async () => {
+  const { db } = await createTestDb();
+  const viewer = `${APP}/ap/users/viewer`;
+  await seedActor(db, viewer);
+  const priv = await seedCommunity(db, "privlarge", "private");
+
+  const audience = [
+    ...Array.from({ length: 110 }, (_, i) => `https://remote.test/g/${i}`),
+    priv,
+  ];
+  const largeObj = {
+    apId: "o-large",
+    communityApId: null,
+    audienceJson: JSON.stringify(audience),
+  };
+
+  expect(await canViewerReadObject(db, largeObj, viewer)).toBe(false);
+  expect(await canViewerReadObject(db, largeObj, null)).toBe(false);
+
+  await db
+    .insert(communityMembers)
+    .values({ communityApId: priv, actorApId: viewer, role: "member" });
+  expect(await canViewerReadObject(db, largeObj, viewer)).toBe(true);
 });
