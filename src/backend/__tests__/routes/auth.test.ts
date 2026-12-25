@@ -564,6 +564,92 @@ test.each(["put", "get", "delete"] as const)(
   },
 );
 
+test("GET /api/auth/accounts omits soft-deleted sub-accounts", async () => {
+  const { db } = await createTestDb();
+  const ownerApId = "https://test.yurucommu.com/ap/users/tako";
+  const activeSubApId = "https://test.yurucommu.com/ap/users/tako_active";
+  const deletedSubApId = "https://test.yurucommu.com/ap/users/tako_deleted";
+
+  await db.insert(actors).values([
+    {
+      apId: ownerApId,
+      type: "Person",
+      preferredUsername: "tako",
+      name: "tako",
+      inbox: `${ownerApId}/inbox`,
+      outbox: `${ownerApId}/outbox`,
+      followersUrl: `${ownerApId}/followers`,
+      followingUrl: `${ownerApId}/following`,
+      publicKeyPem: "pk-owner",
+      privateKeyPem: "sk-owner",
+      role: "owner",
+      takosUserId: "password:owner",
+    },
+    {
+      apId: activeSubApId,
+      type: "Person",
+      preferredUsername: "tako_active",
+      name: "Active Sub",
+      inbox: `${activeSubApId}/inbox`,
+      outbox: `${activeSubApId}/outbox`,
+      followersUrl: `${activeSubApId}/followers`,
+      followingUrl: `${activeSubApId}/following`,
+      publicKeyPem: "pk-active",
+      privateKeyPem: "sk-active",
+      role: "member",
+      ownerActorApId: ownerApId,
+    },
+    {
+      apId: deletedSubApId,
+      type: "Person",
+      preferredUsername: "tako_deleted",
+      name: "Deleted Sub",
+      inbox: `${deletedSubApId}/inbox`,
+      outbox: `${deletedSubApId}/outbox`,
+      followersUrl: `${deletedSubApId}/followers`,
+      followingUrl: `${deletedSubApId}/following`,
+      publicKeyPem: "pk-deleted",
+      privateKeyPem: "sk-deleted",
+      role: "member",
+      ownerActorApId: ownerApId,
+      deletedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ]);
+
+  const app = new Hono();
+  app.use("/api/auth/*", async (c, next) => {
+    (c as unknown as { set: (k: string, v: unknown) => void }).set("db", db);
+    (c as unknown as { set: (k: string, v: unknown) => void }).set("actor", {
+      ap_id: ownerApId,
+      preferred_username: "tako",
+      name: "tako",
+      summary: null,
+      icon_url: null,
+      header_url: null,
+      follower_count: 0,
+      following_count: 0,
+      post_count: 0,
+      role: "owner",
+      public_key_pem: "pk-owner",
+      takos_user_id: "password:owner",
+    });
+    await next();
+  });
+  app.route("/api/auth", authRoutes);
+
+  const res = await app.fetch(
+    new Request("https://test.yurucommu.com/api/auth/accounts"),
+    { APP_URL: "https://test.yurucommu.com", KV: new MockKVNamespace() },
+  );
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as {
+    accounts: Array<{ ap_id: string }>;
+    current_ap_id: string;
+  };
+  expect(body.current_ap_id).toBe(ownerApId);
+  expect(body.accounts.map((a) => a.ap_id)).toEqual([ownerApId, activeSubApId]);
+});
+
 /** Helper: assert value is not null */
 function assert_not_null<T>(value: T | null): asserts value is T {
   if (value === null) {
