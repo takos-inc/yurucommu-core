@@ -222,7 +222,11 @@ export function createRealtimeClient(): RealtimeClient {
 
     ws.onopen = () => {
       if (socket !== ws) return;
-      ws.send(JSON.stringify({ t: "hello", lastEventId }));
+      try {
+        ws.send(JSON.stringify({ t: "hello", lastEventId }));
+      } catch {
+        // close/error handler will reconnect
+      }
     };
 
     ws.onmessage = (message: MessageEvent) => {
@@ -251,7 +255,11 @@ export function createRealtimeClient(): RealtimeClient {
           dispatchResync();
           return;
         case "ping":
-          ws.send(JSON.stringify({ t: "pong" }));
+          try {
+            ws.send(JSON.stringify({ t: "pong" }));
+          } catch {
+            // close/error handler will reconnect
+          }
           return;
         case "pong":
           return;

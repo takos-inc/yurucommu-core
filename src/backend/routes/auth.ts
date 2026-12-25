@@ -608,9 +608,12 @@ auth.get("/accounts", async (c) => {
     })
     .from(actors)
     .where(
-      or(
-        eq(actors.apId, rootOwnerApId),
-        eq(actors.ownerActorApId, rootOwnerApId),
+      and(
+        notDeleted(actors),
+        or(
+          eq(actors.apId, rootOwnerApId),
+          eq(actors.ownerActorApId, rootOwnerApId),
+        ),
       ),
     )
     .orderBy(asc(actors.createdAt))

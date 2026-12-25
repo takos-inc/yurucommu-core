@@ -4,7 +4,7 @@
 
 import { Hono } from "hono";
 import { mediaReferenceError } from "../../lib/errors.ts";
-import { and, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { BatchDatabase, D1Batch } from "../../../db/database.ts";
 import type { Database } from "../../../db/index.ts";
 import {
