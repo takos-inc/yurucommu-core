@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
 /**
  * Regression test for #27 (DM Mention tag): a DM sent to a remote recipient
  * must include a `tag: [{ type: 'Mention', href, name: '@user@domain' }]` on
@@ -13,38 +12,24 @@ import { readFile } from "node:fs/promises";
 import { Hono } from "hono";
 
 import { eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/libsql";
-import { createClient } from "@libsql/client";
-
-import * as schema from "../../../db/schema.ts";
 import type { Database } from "../../../db/index.ts";
+import { createTestDb } from "../helpers/d1-semantics.ts";
 import {
   actorCache,
   activities,
   actors,
   deliveryResolutions,
+  objectRecipients,
+  objects,
 } from "../../../db/index.ts";
 import type { Actor, Env, Variables } from "../../types.ts";
+import { getConversationId } from "../../lib/dm-conversation-id.ts";
 import dmRoutes from "../../routes/dm/messages.ts";
 
 const APP_URL = "https://yuru.test";
-const MIGRATIONS = [
-  "0001_init.sql",
-  "0002_social_remote_actor_edges.sql",
-  "0004_blocklist.sql",
-  "0008_actor_fields_aka.sql",
-  "0009_object_tags.sql",
-  "0023_delivery_resolution_outbox.sql",
-];
 
 async function freshDb(): Promise<Database> {
-  const client = createClient({ url: ":memory:" });
-  const root = new URL("../../../../migrations/", import.meta.url);
-  for (const file of MIGRATIONS) {
-    const sql = await readFile(new URL(file, root), "utf8");
-    await client.executeMultiple(sql);
-  }
-  return drizzle(client, { schema }) as unknown as Database;
+  return (await createTestDb()).db;
 }
 
 function localApId(username: string): string {
@@ -211,4 +196,186 @@ test("remote DM Mention falls back to apId-derived handle when no preferredUsern
       name: "@carol@remote.example",
     },
   ]);
+});
+
+test("sender can read an outbound remote DM without a local actor FK", async () => {
+  const db = await freshDb();
+  const senderApId = await insertLocalActor(db, "sender");
+  const recipientApId = "https://remote.example/users/bob";
+  await insertCachedRemoteActor(db, recipientApId, "bob");
+
+  const sendResponse = await sendDmTo(db, senderApId, recipientApId);
+  expect(sendResponse.status).toBe(201);
+  const sent = (await sendResponse.json()) as {
+    message: { id: string; content: string };
+    conversation_id: string;
+  };
+
+  // Remote AP-IDs are not local `actors` rows, so the FK-backed
+  // object_recipients table must not be used as the sender's ownership proof.
+  expect(
+    await db
+      .select()
+      .from(objectRecipients)
+      .where(eq(objectRecipients.objectApId, sent.message.id)),
+  ).toEqual([]);
+
+  const readResponse = await appWith(db, fakeActor(senderApId, "sender")).fetch(
+    new Request(
+      `${APP_URL}/user/${encodeURIComponent(recipientApId)}/messages`,
+    ),
+    envFor(db),
+  );
+  expect(readResponse.status).toBe(200);
+  const read = (await readResponse.json()) as {
+    messages: Array<{ id: string; content: string; sender: { ap_id: string } }>;
+    conversation_id: string;
+  };
+  expect(read.messages).toHaveLength(1);
+  expect(read.messages[0]).toMatchObject({
+    id: sent.message.id,
+    content: sent.message.content,
+    sender: { ap_id: senderApId },
+  });
+  expect(read.conversation_id).toBe(sent.conversation_id);
+  const otherRecipientApId = "https://remote.example/users/carol";
+  await insertCachedRemoteActor(db, otherRecipientApId, "carol");
+  const otherThread = await appWith(db, fakeActor(senderApId, "sender")).fetch(
+    new Request(
+      `${APP_URL}/user/${encodeURIComponent(otherRecipientApId)}/messages`,
+    ),
+    envFor(db),
+  );
+  expect(otherThread.status).toBe(200);
+  expect((await otherThread.json()).messages).toEqual([]);
+  expect(
+    await db
+      .select({ apId: objects.apId })
+      .from(objects)
+      .where(eq(objects.apId, sent.message.id)),
+  ).toHaveLength(1);
+});
+
+test("a local recipient still needs its indexed recipient edge to read an inbound DM", async () => {
+  const db = await freshDb();
+  const recipientApId = await insertLocalActor(db, "recipient");
+  const senderApId = "https://remote.example/users/sender";
+  await insertCachedRemoteActor(db, senderApId, "sender");
+  const messageId = `${senderApId}/objects/inbound-dm`;
+  const conversationId = getConversationId(APP_URL, recipientApId, senderApId);
+  await db.insert(objects).values({
+    apId: messageId,
+    type: "Note",
+    attributedTo: senderApId,
+    content: "inbound remote DM",
+    visibility: "direct",
+    toJson: JSON.stringify([recipientApId]),
+    conversation: conversationId,
+    isLocal: 0,
+  });
+  const recipientApp = appWith(db, fakeActor(recipientApId, "recipient"));
+  const path = `${APP_URL}/user/${encodeURIComponent(senderApId)}/messages`;
+  const withoutRecipientEdge = await recipientApp.fetch(
+    new Request(path),
+    envFor(db),
+  );
+  expect(withoutRecipientEdge.status).toBe(200);
+  expect((await withoutRecipientEdge.json()).messages).toEqual([]);
+
+  await db.insert(objectRecipients).values({
+    objectApId: messageId,
+    recipientApId: recipientApId,
+    type: "to",
+  });
+  const withRecipientEdge = await recipientApp.fetch(
+    new Request(path),
+    envFor(db),
+  );
+  expect(withRecipientEdge.status).toBe(200);
+  const received = (await withRecipientEdge.json()) as {
+    messages: Array<{ id: string; sender: { ap_id: string } }>;
+  };
+  expect(received.messages).toHaveLength(1);
+  expect(received.messages[0]).toMatchObject({
+    id: messageId,
+    sender: { ap_id: senderApId },
+  });
+});
+
+test("pre-upgrade outbound remote DM rows remain readable without rewriting stored data", async () => {
+  const db = await freshDb();
+  const senderApId = await insertLocalActor(db, "sender");
+  const recipientApId = "https://remote.example/users/bob";
+  await insertCachedRemoteActor(db, recipientApId, "bob");
+  const legacyId = `${APP_URL}/ap/objects/legacy-remote-dm`;
+  const conversationId = getConversationId(APP_URL, senderApId, recipientApId);
+  const legacyNote = {
+    apId: legacyId,
+    type: "Note",
+    attributedTo: senderApId,
+    content: "legacy remote DM",
+    visibility: "direct",
+    toJson: JSON.stringify([recipientApId]),
+    conversation: conversationId,
+    published: "2026-01-01T00:00:00.000Z",
+    isLocal: 1,
+  };
+  await db.insert(objects).values(legacyNote);
+  const storedBefore = await db
+    .select()
+    .from(objects)
+    .where(eq(objects.apId, legacyId));
+
+  const readResponse = await appWith(db, fakeActor(senderApId, "sender")).fetch(
+    new Request(
+      `${APP_URL}/user/${encodeURIComponent(recipientApId)}/messages`,
+    ),
+    envFor(db),
+  );
+  expect(readResponse.status).toBe(200);
+  const read = (await readResponse.json()) as {
+    messages: Array<{ id: string; content: string }>;
+    conversation_id: string;
+  };
+  expect(read.messages).toEqual([
+    expect.objectContaining({ id: legacyId, content: "legacy remote DM" }),
+  ]);
+  expect(read.conversation_id).toBe(conversationId);
+  expect(
+    await db.select().from(objects).where(eq(objects.apId, legacyId)),
+  ).toEqual(storedBefore);
+  expect(
+    await db
+      .select()
+      .from(objectRecipients)
+      .where(eq(objectRecipients.objectApId, legacyId)),
+  ).toEqual([]);
+});
+
+test("malformed persisted direct-message recipients do not widen sender visibility", async () => {
+  const db = await freshDb();
+  const senderApId = await insertLocalActor(db, "sender");
+  const remoteApId = "https://remote.example/users/bob";
+  await insertCachedRemoteActor(db, remoteApId, "bob");
+  const malformedId = `${APP_URL}/ap/objects/malformed-remote-dm`;
+  await db.insert(objects).values({
+    apId: malformedId,
+    type: "Note",
+    attributedTo: senderApId,
+    content: "must stay hidden",
+    visibility: "direct",
+    toJson: "not-json",
+    conversation: getConversationId(APP_URL, senderApId, remoteApId),
+    isLocal: 1,
+  });
+
+  const readResponse = await appWith(db, fakeActor(senderApId, "sender")).fetch(
+    new Request(`${APP_URL}/user/${encodeURIComponent(remoteApId)}/messages`),
+    envFor(db),
+  );
+  expect(readResponse.status).toBe(200);
+  const read = (await readResponse.json()) as {
+    messages: Array<{ id: string }>;
+  };
+  expect(read.messages).toEqual([]);
 });

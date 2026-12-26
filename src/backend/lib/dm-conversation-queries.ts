@@ -7,13 +7,12 @@ import { getConversationId } from "./dm-conversation-id.ts";
  * Indexed lookup of the object AP-IDs a given actor was addressed on as a DM
  * recipient.
  *
- * DM writes (dm/messages.ts, takos-tools/dm.ts, inbox-content-handlers.ts)
- * record every recipient in the `object_recipients` link table with
- * `type = 'to'` and `recipient_ap_id = <recipient>`, backed by the
- * `object_recipients_recipient_created_idx` index. Selecting object AP-IDs from
- * that table on an equality of `recipient_ap_id` is index-served, whereas the
- * equivalent `to_json LIKE '%"<apId>"%'` substring scan over the `objects`
- * table cannot use an index and degrades to a full-table scan.
+ * Local deliveries and inbound DMs record the local recipient in the
+ * `object_recipients` link table with `type = 'to'`, backed by the
+ * `object_recipients_recipient_created_idx` index. Remote AP-IDs are not local
+ * `actors` rows and cannot be inserted into this FK-backed table; authored
+ * messages use their persisted `to_json` audience instead. Selecting inbound
+ * object AP-IDs here keeps recipient reads index-served.
  *
  * Returned as a Drizzle subquery so callers can use it inside `inArray(
  * objects.apId, ...)` — the same recipient-membership semantics (the `to`
@@ -31,7 +30,12 @@ export function recipientObjectIds(db: Database, recipientApId: string) {
     );
 }
 
-/** Match either sender/recipient direction through indexed `to` membership. */
+/**
+ * Match either side of a DM thread. Received DMs use the local indexed
+ * recipient link. Authored DMs use their persisted ActivityPub `to` list:
+ * remote recipient AP-IDs are intentionally not inserted into
+ * `object_recipients`, whose recipient FK is local-actor-only.
+ */
 export function dmPairMembershipWhere(
   db: Database,
   actorApId: string,
@@ -40,7 +44,14 @@ export function dmPairMembershipWhere(
   return or(
     and(
       eq(objects.attributedTo, actorApId),
-      inArray(objects.apId, recipientObjectIds(db, otherApId)),
+      sql`EXISTS (
+        SELECT 1
+        FROM json_each(
+          CASE WHEN json_valid(${objects.toJson}) THEN ${objects.toJson} ELSE '[]' END
+        ) AS dm_recipient
+        WHERE dm_recipient.type = 'text'
+          AND dm_recipient.value = ${otherApId}
+      )`,
     ),
     and(
       eq(objects.attributedTo, otherApId),
