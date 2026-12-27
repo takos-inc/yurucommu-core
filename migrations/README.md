@@ -16,6 +16,64 @@ SQL migrations for the yurucommu social engine. Deployable product repos
 
 ## Naming convention
 
+### Migration 0042 and Takosumi sign-in
+
+Web sign-in and the mobile token exchange verify the ID token and check
+the database's single Takosumi issuer before resolving an actor. The
+[OpenID Connect identity](https://openid.net/specs/openid-connect-core-1_0.html#ClaimStability)
+is the issuer and subject together. The existing `takos:<sub>` key keeps
+the same local actor, posts, sessions, and attachments. The separate
+`takosumi_oidc_issuer` table records the issuer for that namespace.
+The owner subject pin can bootstrap a new owner only. It cannot reassign
+an existing owner or implicitly register a new member. Member provisioning
+still requires the explicit subject allowlist.
+
+For the first verified Takosumi login in an instance with no existing
+Takosumi subjects, the service claims the single row atomically. Concurrent
+requests must agree with the stored result. A missing row in a database
+that already contains a Takosumi actor fails closed. Password sign-in,
+other providers and existing local sessions do not depend on this row.
+
+**Upgrade an instance with prior accounts**
+
+1. Keep the old login writers stopped during the change. Back up the
+   database, including the actor and session tables, and preserve the
+   previous deployment's trusted issuer, client, and physical database
+   identity in the private operations record. Verify a restore on a copy.
+2. Verify that the same issuer served all retained Takosumi subjects
+   in this database using the old deployment and registration history.
+   Stop if that history is missing, mixed, or inconsistent. An email,
+   matching subject text, new login, owner pin or redirect URL cannot
+   establish the original issuer.
+3. Apply the numbered migrations through the normal product path. With
+   the database owner's authority, check the single slot. If empty and
+   the previous deployment is verified, bind that original issuer once
+   with a parameterized statement in the operator's database tool.
+   Use the verifier's spelling with trailing slashes removed. Preserve
+   the entire issuer path. Never take this value from the login request.
+
+   ```sql
+   INSERT INTO takosumi_oidc_issuer(slot, issuer)
+   VALUES (1, ?)
+   ON CONFLICT(slot) DO NOTHING;
+   SELECT issuer FROM takosumi_oidc_issuer WHERE slot = 1;
+   ```
+
+4. Confirm the readback matches the verified issuer and deployment
+   configuration. Rehearse a returning owner and member, an unrelated
+   subject and a different issuer. Verify the same actor IDs and the
+   absence of new sessions on refusal before resuming traffic.
+
+If the original mapping cannot be established, leave the OIDC path closed.
+A conflicting issuer yields `oidc_issuer_unavailable`. Restore the original
+configuration after verification. Do not delete the row, overwrite it
+with the new provider, or roll back to code that ignores the binding.
+Moving an identity to another issuer requires separate verification of
+both identities, a stable actor mapping and retirement of the old grants.
+This migration provides no such transfer and does not revoke sessions.
+
+### Earlier migrations
+
 Migration 0041 adds owner-scoped RTC history while preserving the applied
 history table and rows. Reads merge retained own rows; a lifecycle write
 imports only its own legacy metadata in one statement. Apply before serving

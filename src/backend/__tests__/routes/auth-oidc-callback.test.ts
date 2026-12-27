@@ -379,14 +379,24 @@ async function signInWith(
   db: Database,
   kv: MockKV,
   takosumi: unknown,
-  options: { mobile?: boolean; sub?: string; label: string },
+  options: {
+    mobile?: boolean;
+    sub?: string;
+    issuer?: string;
+    ownerSub?: string;
+    allowedSubs?: string;
+    name?: string;
+    label: string;
+  },
 ) {
   const nonce = `nonce-${options.label}`;
   const state = `state-${options.label}`;
   const { privateKey, jwks } = await makeKeyAndJwks();
   const claims = {
     ...validClaims(nonce),
+    ...(options.issuer ? { iss: options.issuer } : {}),
     ...(options.sub ? { sub: options.sub } : {}),
+    ...(options.name ? { name: options.name } : {}),
     takosumi,
   };
   const idToken = await signIdToken(privateKey, "k1", claims);
@@ -404,7 +414,14 @@ async function signInWith(
       })
     : callbackRequest(state, nonce);
   return withStubbedFetch(idToken, jwks, async () =>
-    appFor(db).fetch(request, envWith(db, kv)),
+    appFor(db).fetch(request, {
+      ...envWith(db, kv),
+      ...(options.issuer ? { OIDC_ISSUER_URL: options.issuer } : {}),
+      ...(options.ownerSub ? { OIDC_OWNER_SUB: options.ownerSub } : {}),
+      ...(options.allowedSubs
+        ? { OIDC_ALLOWED_SUBS: options.allowedSubs }
+        : {}),
+    }),
   );
 }
 
@@ -567,5 +584,180 @@ for (const mobile of [false, true]) {
     });
     expect(await refused(intruder)).toBe(true);
     expect(await db.select().from(actors).all()).toHaveLength(1);
+  });
+}
+
+for (const mobile of [false, true]) {
+  const entry = mobile ? "mobile OIDC" : "OAuth callback";
+  const signedIn = (response: Response) =>
+    mobile
+      ? response.status === 200
+      : response.status === 302 && response.headers.get("location") === "/";
+  const expectIssuerUnavailable = async (response: Response) => {
+    if (mobile) {
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({
+        error: "oidc_issuer_unavailable",
+      });
+    } else {
+      expect(response.status).toBe(302);
+      expect(response.headers.get("location")).toBe(
+        "/?error=oidc_issuer_unavailable",
+      );
+    }
+  };
+
+  test(`${entry}: a different signed issuer cannot reuse the owner's subject, and the original issuer resumes`, async () => {
+    const db = await freshDb();
+    const kv = new MockKV();
+    expect(
+      signedIn(
+        await signInWith(db, kv, NEW_OWNER_CLAIM, {
+          mobile,
+          label: `issuer-original-${mobile}`,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      await db
+        .select()
+        .from(schema.takosumiOidcIssuer)
+        .where(eq(schema.takosumiOidcIssuer.slot, 1))
+        .get(),
+    ).toMatchObject({ issuer: ISSUER });
+    const beforeActors = await db.select().from(actors).all();
+    const beforeSessions = await db.select().from(sessions).all();
+
+    await expectIssuerUnavailable(
+      await signInWith(db, kv, NEW_OWNER_CLAIM, {
+        mobile,
+        label: `issuer-foreign-${mobile}`,
+        issuer: "https://foreign-accounts.test",
+        name: "Foreign profile",
+      }),
+    );
+    expect(await db.select().from(actors).all()).toEqual(beforeActors);
+    expect(await db.select().from(sessions).all()).toEqual(beforeSessions);
+
+    expect(
+      signedIn(
+        await signInWith(db, kv, NEW_OWNER_CLAIM, {
+          mobile,
+          label: `issuer-resumed-${mobile}`,
+        }),
+      ),
+    ).toBe(true);
+    const afterActors = await db.select().from(actors).all();
+    expect(afterActors).toHaveLength(1);
+    expect(afterActors[0]?.apId).toBe(beforeActors[0]?.apId);
+  });
+
+  test(`${entry}: an unpinned legacy owner stays unchanged until its original issuer is explicitly pinned`, async () => {
+    const db = await freshDb();
+    const kv = new MockKV();
+    expect(
+      signedIn(
+        await signInWith(db, kv, NEW_OWNER_CLAIM, {
+          mobile,
+          label: `legacy-original-${mobile}`,
+        }),
+      ),
+    ).toBe(true);
+    // Recreate a pre-migration DB with a takos:<sub> actor and no trusted
+    // issuer row. The current signed token is not evidence of its old issuer.
+    await db.run(sql`DELETE FROM takosumi_oidc_issuer WHERE slot = 1`);
+    const beforeActors = await db.select().from(actors).all();
+    const beforeSessions = await db.select().from(sessions).all();
+
+    await expectIssuerUnavailable(
+      await signInWith(db, kv, NEW_OWNER_CLAIM, {
+        mobile,
+        label: `legacy-refused-${mobile}`,
+        name: "Untrusted profile",
+      }),
+    );
+    expect(await db.select().from(actors).all()).toEqual(beforeActors);
+    expect(await db.select().from(sessions).all()).toEqual(beforeSessions);
+    expect(
+      await db
+        .select()
+        .from(schema.takosumiOidcIssuer)
+        .where(eq(schema.takosumiOidcIssuer.slot, 1))
+        .get(),
+    ).toBeUndefined();
+
+    // Model the one-time operator pin after checking the old deployment of
+    // this same DB. Routine subsequent login needs no new approval.
+    await db.run(
+      sql`INSERT INTO takosumi_oidc_issuer (slot, issuer) VALUES (1, ${ISSUER})`,
+    );
+    expect(
+      signedIn(
+        await signInWith(db, kv, NEW_OWNER_CLAIM, {
+          mobile,
+          label: `legacy-resumed-${mobile}`,
+        }),
+      ),
+    ).toBe(true);
+    const afterActors = await db.select().from(actors).all();
+    expect(afterActors).toHaveLength(1);
+    expect(afterActors[0]?.apId).toBe(beforeActors[0]?.apId);
+  });
+
+  test(`${entry}: changing the owner subject pin cannot create a second actor`, async () => {
+    const db = await freshDb();
+    const kv = new MockKV();
+    expect(
+      signedIn(
+        await signInWith(db, kv, NEW_OWNER_CLAIM, {
+          mobile,
+          label: `owner-pin-original-${mobile}`,
+        }),
+      ),
+    ).toBe(true);
+    const beforeActors = await db.select().from(actors).all();
+    const beforeSessions = await db.select().from(sessions).all();
+
+    const response = await signInWith(db, kv, NEW_OWNER_CLAIM, {
+      mobile,
+      label: `owner-pin-changed-${mobile}`,
+      sub: "takos-sub-2",
+      ownerSub: "takos-sub-2",
+    });
+    if (mobile) {
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({
+        error: "actor_creation_failed",
+      });
+    } else {
+      expect(response.status).toBe(302);
+      expect(response.headers.get("location")).toBe(
+        "/?error=actor_creation_failed",
+      );
+    }
+    expect(await db.select().from(actors).all()).toEqual(beforeActors);
+    expect(await db.select().from(sessions).all()).toEqual(beforeSessions);
+
+    // Explicit member admission remains separate from the owner bootstrap pin.
+    expect(
+      signedIn(
+        await signInWith(db, kv, NEW_OWNER_CLAIM, {
+          mobile,
+          label: `owner-pin-allowlisted-${mobile}`,
+          sub: "takos-sub-2",
+          ownerSub: "takos-sub-2",
+          allowedSubs: "takos:takos-sub-2",
+        }),
+      ),
+    ).toBe(true);
+    const afterActors = await db.select().from(actors).all();
+    expect(afterActors).toHaveLength(2);
+    expect(
+      afterActors.find((actor) => actor.apId === beforeActors[0]?.apId)?.role,
+    ).toBe("owner");
+    expect(
+      afterActors.find((actor) => actor.takosUserId === "takos:takos-sub-2")
+        ?.role,
+    ).toBe("member");
   });
 }

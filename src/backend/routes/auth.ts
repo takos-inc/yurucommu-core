@@ -16,6 +16,7 @@ import {
   type VerifiedTakosumiAppGrant,
   verifyOidcIdToken,
 } from "../lib/oidc-id-token.ts";
+import { acceptsTakosumiIssuer } from "../lib/takosumi-oidc-issuer.ts";
 import {
   deleteOAuthState,
   generateCodeChallenge,
@@ -335,6 +336,8 @@ auth.post("/mobile/oidc", async (c) => {
   }
   // Only identity verification is classified as a bad token. Persistence and
   // owner/session failures propagate through the shared error handler.
+  if (!claims.iss || !(await acceptsTakosumiIssuer(c.get("db"), claims.iss)))
+    return c.json({ error: "oidc_issuer_unavailable" }, 403);
   const actorData = await findOrCreateOAuthActor(
     c.get("db"),
     c.env,
@@ -496,6 +499,7 @@ auth.get("/callback/:provider", async (c) => {
   // simply omits it must NOT fall through to unverified userinfo (that would skip
   // the aud + nonce binding the rest of this flow enforces). Fail closed.
   let verifiedTakosumiGrant: VerifiedTakosumiAppGrant | undefined;
+  let verifiedIssuer: string | undefined;
   if (provider.issuer && provider.jwksUrl) {
     if (!tokens.id_token) {
       log.error("OIDC provider returned no id_token", {
@@ -512,6 +516,7 @@ auth.get("/callback/:provider", async (c) => {
         jwksUrl: provider.jwksUrl,
         expectedNonce: storedState.nonce,
       });
+      verifiedIssuer = claims.iss;
       verifiedTakosumiGrant = takosumiGrantFromVerifiedClaims(
         claims,
         "oauth_callback",
@@ -533,6 +538,12 @@ auth.get("/callback/:provider", async (c) => {
     }
   }
 
+  if (
+    providerId === "takos" &&
+    (!verifiedIssuer ||
+      !(await acceptsTakosumiIssuer(c.get("db"), verifiedIssuer)))
+  )
+    return c.redirect("/?error=oidc_issuer_unavailable");
   const actorData = await findOrCreateOAuthActor(
     c.get("db"),
     c.env,

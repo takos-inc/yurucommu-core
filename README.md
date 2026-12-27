@@ -12,7 +12,9 @@ This repository is a library, not a deployable application. Deploy one of the pr
 - **ActivityPub federation**: Cross-server follow, post, boost, like, reply, and community delivery with HTTP Signature verification, SSRF-guarded outbound fetches, and actor/domain blocklists.
 - **Server API**: Hono routes for actors, posts, stories, DMs, communities, media, notifications, search, recommendations, and push registration.
 - **Typed client SDK**: `@takosjp/yurucommu-api` (`packages/api`) for Yurucommu, Yurumeet, mobile, and third-party clients.
-- **Authentication**: Password credentials, Google/X OAuth, and Takosumi Accounts OIDC consumer.
+- **Authentication** supports local passwords, Google/X OAuth and Takosumi Accounts OIDC.
+  Before upgrading a database that already contains Takosumi actors, follow the
+  [issuer verification procedure](migrations/README.md#migration-0042-and-takosumi-sign-in).
 - **Portable runtime lanes**: Single Worker bundle supporting both direct Cloudflare bindings (`cloudflare`) and Takoform Edge v1 portable facades (`portable`). See [Runtime lanes](docs/design/runtime-lanes.md).
 
 ## Package Boundaries

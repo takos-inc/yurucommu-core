@@ -2,7 +2,9 @@
  * Actor-related tables: actors, actorCache, instanceActor, sessions
  */
 
+import { sql } from "drizzle-orm";
 import {
+  check,
   index,
   integer,
   sqliteTable,
@@ -14,6 +16,22 @@ import { nowIso } from "./date-utils.ts";
 // ---------------------------------------------------------------------------
 // ACTORS
 // ---------------------------------------------------------------------------
+
+// Together with takos:<sub> this binds each Takosumi actor to one issuer.
+export const takosumiOidcIssuer = sqliteTable(
+  "takosumi_oidc_issuer",
+  {
+    slot: integer("slot").primaryKey(),
+    issuer: text("issuer").notNull(),
+  },
+  (t) => [
+    check("takosumi_oidc_single_slot", sql`${t.slot} = 1`),
+    check(
+      "takosumi_oidc_issuer_length",
+      sql`length(${t.issuer}) BETWEEN 1 AND 2048`,
+    ),
+  ],
+);
 
 export const actors = sqliteTable(
   "actors",
