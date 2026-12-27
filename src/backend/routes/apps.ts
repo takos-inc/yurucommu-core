@@ -38,6 +38,15 @@ const SANDBOXED_CONTENT_TYPES = new Set([
   "image/svg+xml",
 ]);
 
+const XML_DOCUMENT_CSP = [
+  "sandbox",
+  "default-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
 function inferContentType(path: string): string {
   const ext = path.slice(path.lastIndexOf(".")).toLowerCase();
   return MIME_TYPES[ext] ?? "application/octet-stream";
@@ -48,7 +57,13 @@ function normalizeContentType(contentType: string): string {
 }
 
 function shouldSandboxHostedResponse(contentType: string): boolean {
-  return SANDBOXED_CONTENT_TYPES.has(normalizeContentType(contentType));
+  const normalized = normalizeContentType(contentType);
+  return (
+    SANDBOXED_CONTENT_TYPES.has(normalized) ||
+    normalized === "text/xml" ||
+    normalized === "application/xml" ||
+    normalized.endsWith("+xml")
+  );
 }
 
 function applyHostedSecurityHeaders(
@@ -74,7 +89,15 @@ function applyHostedSecurityHeaders(
   );
 
   if (shouldSandboxHostedResponse(contentType)) {
-    headers.set("Content-Security-Policy", HOSTED_APP_DOCUMENT_CSP);
+    const normalized = normalizeContentType(contentType);
+    const xmlDocument =
+      normalized === "text/xml" ||
+      normalized === "application/xml" ||
+      (normalized.endsWith("+xml") && !SANDBOXED_CONTENT_TYPES.has(normalized));
+    headers.set(
+      "Content-Security-Policy",
+      xmlDocument ? XML_DOCUMENT_CSP : HOSTED_APP_DOCUMENT_CSP,
+    );
   }
 }
 

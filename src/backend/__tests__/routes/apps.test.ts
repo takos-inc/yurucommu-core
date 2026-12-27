@@ -6,11 +6,13 @@ import { createYurucommuBackendApp } from "../../index.ts";
 class MemoryR2ObjectBody {
   readonly httpEtag = "mock-etag";
   readonly httpMetadata?: { contentType?: string };
+  readonly contentType?: string;
 
   constructor(
     private readonly bytes: Uint8Array,
     contentType?: string,
   ) {
+    this.contentType = contentType;
     this.httpMetadata = contentType ? { contentType } : undefined;
   }
 
@@ -161,6 +163,68 @@ test("hosted HTML responses use sandbox CSP instead of the backend app CSP", asy
   expect(csp).toContain("form-action 'none'");
   expect(!csp.includes("allow-same-origin")).toBeTruthy();
   expect(!csp.includes("https://unpkg.com")).toBeTruthy();
+});
+
+test("hosted XML documents are sandboxed with scripts and active loads disabled", async () => {
+  const app = createYurucommuBackendApp();
+  const media = new MemoryR2Bucket();
+  const document = '<?xml version="1.0"?><root>safe fixture</root>';
+
+  const contentTypes = [
+    ["application/xml; charset=utf-8", "application/xml; charset=utf-8"],
+    ["text/xml", "text/xml"],
+    ["application/rss+xml", "application/rss+xml"],
+    ["application/atom+xml", "application/atom+xml"],
+    ["application/example+xml", "application/example+xml"],
+  ] as const;
+  for (const [
+    index,
+    [contentType, expectedContentType],
+  ] of contentTypes.entries()) {
+    const fileName = `feed-${index}.xml`;
+    await media.put(`hosted/client-1/demo/${fileName}`, document, {
+      httpMetadata: { contentType },
+    });
+    expect(await media.get(`hosted/client-1/demo/${fileName}`)).not.toBeNull();
+
+    const res = await app.fetch(
+      new Request(`https://test.local/hosted/client-1/demo/${fileName}`),
+      createEnv(media),
+    );
+
+    expect(res.status).toEqual(200);
+    expect(res.headers.get("Content-Type")).toEqual(expectedContentType);
+    expect(res.headers.get("X-Content-Type-Options")).toEqual("nosniff");
+    expect(await res.text()).toEqual(document);
+    const csp = res.headers.get("Content-Security-Policy");
+    expect(csp).toContain("sandbox");
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).not.toContain("allow-scripts");
+  }
+
+  await media.put("hosted/client-1/demo/document.xhtml", "<html/>", {
+    httpMetadata: { contentType: "application/xhtml+xml" },
+  });
+  const xhtml = await app.fetch(
+    new Request("https://test.local/hosted/client-1/demo/document.xhtml"),
+    createEnv(media),
+  );
+  expect(xhtml.status).toBe(200);
+  expect(xhtml.headers.get("Content-Security-Policy")).toContain(
+    "sandbox allow-scripts allow-downloads",
+  );
+
+  await media.put("hosted/client-1/demo/icon.svg", "<svg/>", {
+    httpMetadata: { contentType: "image/svg+xml" },
+  });
+  const svg = await app.fetch(
+    new Request("https://test.local/hosted/client-1/demo/icon.svg"),
+    createEnv(media),
+  );
+  expect(svg.status).toBe(200);
+  expect(svg.headers.get("Content-Security-Policy")).toContain(
+    "sandbox allow-scripts allow-downloads",
+  );
 });
 
 test("hosted SPA fallback inherits the sandbox CSP", async () => {
