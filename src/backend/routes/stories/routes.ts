@@ -27,6 +27,7 @@ import { storyToActivityPub } from "../../lib/activitypub-helpers.ts";
 import { excludeModeratedActors } from "../../lib/feed-exclude.ts";
 import { maybeReapDrainedTombstones } from "../../lib/actor-tombstones.ts";
 import { checkCommunityPostPermission } from "../../lib/community-post-permission.ts";
+import { hasForeignMediaReference } from "../../lib/media-ownership.ts";
 import { rateLimit, RateLimitConfigs } from "../../middleware/rate-limit.ts";
 import {
   buildAuthor,
@@ -602,6 +603,12 @@ stories.post("/", async (c) => {
     caption,
     overlays: body.overlays || undefined,
   };
+  if (await hasForeignMediaReference(db, actor.ap_id, storyData)) {
+    return c.json(
+      { error: "Story cannot reference another account's media" },
+      403,
+    );
+  }
   const attachmentsJson = JSON.stringify(storyData);
 
   const storyInsert = db.insert(objects).values({

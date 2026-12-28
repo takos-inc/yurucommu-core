@@ -48,6 +48,7 @@ import { deleteSessionSafely, rotateSession } from "./auth-session.ts";
 import { logger } from "../lib/logger.ts";
 import { rawSessionCredential } from "../lib/session-actor.ts";
 import { deleteSessionWebPushers } from "../lib/notification-pushers.ts";
+import { revokeRealtimeSessionBestEffort } from "../runtime/realtime-hub.ts";
 
 const log = logger.child({ component: "auth" });
 
@@ -255,10 +256,25 @@ auth.post("/login", async (c) => {
   return c.json({ success: true });
 });
 
+function isJsonContentType(contentType: string | undefined): boolean {
+  if (!contentType) return false;
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
 // Native password authentication. The credential is a host-owned session,
 // not the password itself and not a browser cookie, so Tauri/native clients can
 // call the same API safely from any app origin.
 auth.post("/mobile/login", async (c) => {
+  if (!isJsonContentType(c.req.header("Content-Type"))) {
+    return c.json(
+      {
+        error: "Content-Type must be application/json",
+        code: "UNSUPPORTED_MEDIA_TYPE",
+      },
+      415,
+    );
+  }
   const config = getAuthConfig(c.env);
   if (!config.passwordEnabled) {
     return c.json({ error: "Password auth not enabled" }, 400);
@@ -308,6 +324,15 @@ auth.post("/mobile/login", async (c) => {
 // used by password login. This keeps product APIs independent from the
 // operator's token format and makes session revocation host-local.
 auth.post("/mobile/oidc", async (c) => {
+  if (!isJsonContentType(c.req.header("Content-Type"))) {
+    return c.json(
+      {
+        error: "Content-Type must be application/json",
+        code: "UNSUPPORTED_MEDIA_TYPE",
+      },
+      415,
+    );
+  }
   const provider = getProvider(c.env, "takos");
   if (!provider?.issuer || !provider.jwksUrl) {
     return c.json({ error: "OIDC auth not enabled" }, 400);
@@ -559,24 +584,39 @@ auth.get("/callback/:provider", async (c) => {
 auth.post("/logout", async (c) => {
   const sessionId = rawSessionCredential(c);
   if (sessionId) {
-    const actor = c.get("actor");
-    if (actor) {
+    const db = c.get("db");
+    let sessionKey: string | null = null;
+    let actorApId = c.get("actor")?.ap_id;
+    try {
+      sessionKey = await hashSessionIdForEnv(c.env, sessionId);
+      if (!actorApId) {
+        const existingSession = await db
+          .select({ memberId: sessions.memberId })
+          .from(sessions)
+          .where(eq(sessions.id, sessionKey))
+          .get();
+        actorApId = existingSession?.memberId;
+      }
+    } catch {
+      // Let deleteSessionSafely produce the canonical SessionRevocationError
+      // if hashing or storage is unavailable.
+    }
+    if (actorApId && sessionKey) {
       // Stop this session's browser push subscriptions now. Best effort:
       // delivery also refuses rows whose session no longer exists.
       try {
-        await deleteSessionWebPushers(
-          c.get("db"),
-          actor.ap_id,
-          await hashSessionIdForEnv(c.env, sessionId),
-        );
+        await deleteSessionWebPushers(db, actorApId, sessionKey);
       } catch {
         log.warn("Failed to remove the session's web push subscriptions", {
           event: "auth.logout.webpush_cleanup_failed",
         });
       }
     }
-    await deleteSessionSafely(c.get("db"), c.env, sessionId, "logout");
+    await deleteSessionSafely(db, c.env, sessionId, "logout");
     deleteCookie(c, "session");
+    if (actorApId && sessionKey) {
+      await revokeRealtimeSessionBestEffort(c.env, actorApId, sessionKey);
+    }
   }
   return c.json({ success: true });
 });

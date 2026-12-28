@@ -168,3 +168,70 @@ test("csrfProtection (dev localhost): rejects localhost-substring attacker host"
   expect(res.status).toEqual(403);
   expect(await res.json()).toEqual({ error: "CSRF validation failed" });
 });
+
+test("csrfProtection rejects cookie-less cross-site and non-JSON requests to native mobile auth endpoints", async () => {
+  const app = createApp();
+  const env = { APP_URL: "https://test.local" } as never;
+
+  for (const path of ["/api/auth/mobile/login", "/api/auth/mobile/oidc"]) {
+    const textPlainNoOrigin = await app.fetch(
+      new Request(`https://test.local${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: '{"password":"wrong"}',
+      }),
+      env,
+    );
+    expect(textPlainNoOrigin.status).toBe(403);
+
+    const evilOrigin = await app.fetch(
+      new Request(`https://test.local${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://evil.example",
+        },
+        body: '{"password":"wrong"}',
+      }),
+      env,
+    );
+    expect(evilOrigin.status).toBe(403);
+
+    const nullOrigin = await app.fetch(
+      new Request(`https://test.local${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "null",
+        },
+        body: '{"password":"wrong"}',
+      }),
+      env,
+    );
+    expect(nullOrigin.status).toBe(403);
+
+    const crossSiteFetch = await app.fetch(
+      new Request(`https://test.local${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "cross-site",
+        },
+        body: '{"password":"wrong"}',
+      }),
+      env,
+    );
+    expect(crossSiteFetch.status).toBe(403);
+
+    // Positive control: headerless native client sending application/json passes.
+    const nativeJson = await app.fetch(
+      new Request(`https://test.local${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: "{}",
+      }),
+      env,
+    );
+    expect(nativeJson.status).toBe(200);
+  }
+});

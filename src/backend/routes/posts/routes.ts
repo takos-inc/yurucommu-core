@@ -41,6 +41,7 @@ import {
 import { loadActorInfoMap, requireActor } from "../actors-helpers.ts";
 import { preparePostInsertStatements } from "../../lib/post-insert.ts";
 import { checkCommunityPostPermission } from "../../lib/community-post-permission.ts";
+import { hasForeignMediaReference } from "../../lib/media-ownership.ts";
 import { communityReadableApIds } from "../../lib/community-visibility.ts";
 import { encodeFeedCursor, feedCursorWhere } from "../../lib/feed-cursor.ts";
 import {
@@ -158,6 +159,16 @@ posts.post("/", async (c) => {
   const { body, content, summary } = validation;
 
   const db = c.get("db");
+  if (
+    body.attachments &&
+    body.attachments.length > 0 &&
+    (await hasForeignMediaReference(db, actor.ap_id, body.attachments))
+  ) {
+    return c.json(
+      { error: "Attachments cannot reference another account's media" },
+      403,
+    );
+  }
   const visibility = normalizeVisibility(body.visibility);
 
   const communityCheck = await checkCommunityPostPermission(

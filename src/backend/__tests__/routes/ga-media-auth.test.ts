@@ -374,10 +374,11 @@ test("PRIVATE-community story media is members-only (stored visibility=public is
   expectPrivateNoStore(authorRes);
 });
 
-test("PUBLIC-community story media stays viewable (served, not gated)", async () => {
+test("PUBLIC-community story media is members-only while PUBLIC-community post media stays viewable", async () => {
   const db = await freshDb();
   const env = envFor(db);
   const author = await insertLocalActor(db, "alice");
+  const member = await insertLocalActor(db, "bob");
   const outsider = await insertLocalActor(db, "mallory");
   await seedUpload(db, env, author);
 
@@ -394,6 +395,10 @@ test("PUBLIC-community story media stays viewable (served, not gated)", async ()
     privateKeyPem: "priv",
     createdBy: author,
   });
+  await db.insert(communityMembers).values([
+    { communityApId, actorApId: author },
+    { communityApId, actorApId: member },
+  ]);
   await db.insert(objects).values({
     apId: `${APP_URL}/ap/objects/story2`,
     type: "Story",
@@ -408,7 +413,24 @@ test("PUBLIC-community story media stays viewable (served, not gated)", async ()
     isLocal: 1,
   });
 
-  // A public community gates nothing: a non-member (and anonymous) still gets it.
+  // Community Stories are members-only even in a public community.
+  expect(
+    (await getMedia(db, env, fakeActor(outsider, "mallory"))).status,
+  ).toEqual(403);
+  expect((await getMedia(db, env, null)).status).toEqual(403);
+  const memberRes = await getMedia(db, env, fakeActor(member, "bob"));
+  expect(memberRes.status).toEqual(200);
+  expectPrivateNoStore(memberRes);
+  const authorRes = await getMedia(db, env, fakeActor(author, "alice"));
+  expect(authorRes.status).toEqual(200);
+  expectPrivateNoStore(authorRes);
+
+  // An ordinary public Note in the same public community remains viewable to
+  // non-members and anonymous viewers.
+  await db
+    .update(objects)
+    .set({ type: "Note" })
+    .where(eq(objects.apId, `${APP_URL}/ap/objects/story2`));
   expect(
     (await getMedia(db, env, fakeActor(outsider, "mallory"))).status,
   ).toEqual(200);

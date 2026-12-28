@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -13,6 +13,7 @@ import {
 import {
   preparePackageCandidate,
   publishPreparedPackage,
+  stripPublishCredentials,
 } from "./publish-package-resumable.mjs";
 import { assertPackedPackageRepository } from "./npm-provenance.mjs";
 import { npmPublishAuthenticationMode } from "./npm-publish-auth.mjs";
@@ -75,6 +76,7 @@ function git(...args) {
 function run(command, args, options = {}) {
   return execFileSync(command, args, {
     cwd: options.cwd ?? repo,
+    env: options.env ?? process.env,
     encoding: "utf8",
     stdio: options.capture ? ["ignore", "pipe", "pipe"] : "inherit",
     maxBuffer: 64 * 1024 * 1024,
@@ -138,7 +140,8 @@ const branch = git("rev-parse", "--abbrev-ref", "HEAD");
 process.stdout.write(`source ${commit} (${branch}, ${requiredTag})\n`);
 
 process.stdout.write("\n==> bun run check\n");
-run("bun", ["run", "check"]);
+const unprivilegedEnv = stripPublishCredentials(process.env);
+run("bun", ["run", "check"], { env: unprivilegedEnv });
 
 const tempRoot = await mkdtemp(join(tmpdir(), "yurucommu-package-family-"));
 let targetTouched = false;
@@ -158,6 +161,34 @@ try {
   assertSafePackageFiles(api);
   assertPackedPackageRepository(core.tarballPath, CORE_PACKAGE);
   assertPackedPackageRepository(api.tarballPath, API_PACKAGE);
+
+  // Freeze the prepared tarballs as read-only and hand separate read-only
+  // copies to the offline consumer check so verification cannot mutate the
+  // publish artifacts or resolve unpinned dependencies from npm while OIDC
+  // publish credentials exist in the parent environment.
+  const consumerTarballDir = await mkdtemp(
+    join(tempRoot, "consumer-tarballs-"),
+  );
+  const coreConsumerTarball = join(
+    consumerTarballDir,
+    basename(core.tarballPath),
+  );
+  const apiConsumerTarball = join(
+    consumerTarballDir,
+    basename(api.tarballPath),
+  );
+  await Promise.all([
+    chmod(core.tarballPath, 0o444),
+    chmod(api.tarballPath, 0o444),
+  ]);
+  await Promise.all([
+    copyFile(core.tarballPath, coreConsumerTarball),
+    copyFile(api.tarballPath, apiConsumerTarball),
+  ]);
+  await Promise.all([
+    chmod(coreConsumerTarball, 0o444),
+    chmod(apiConsumerTarball, 0o444),
+  ]);
 
   candidateRecord = {
     kind: "takos.package-candidate@v1",
@@ -182,15 +213,20 @@ try {
   process.stdout.write(`\n${JSON.stringify(candidateRecord, null, 2)}\n`);
 
   process.stdout.write("\n==> exact-tarball consumer check\n");
-  run("bun", [
-    "run",
-    "check:packed-consumer",
-    "--",
-    "--core-tarball",
-    core.tarballPath,
-    "--api-tarball",
-    api.tarballPath,
-  ]);
+  run(
+    "bun",
+    [
+      "run",
+      "check:packed-consumer",
+      "--",
+      "--offline",
+      "--core-tarball",
+      coreConsumerTarball,
+      "--api-tarball",
+      apiConsumerTarball,
+    ],
+    { env: unprivilegedEnv },
+  );
 
   // Authentication is checked only after every non-mutating gate succeeds.
   // npm whoami does not support trusted publishing.  npm itself exchanges the
@@ -237,14 +273,23 @@ try {
     );
   }
 
-  process.stdout.write("\n==> registry consumer readback\n");
-  run("bun", [
-    "run",
-    "check:packed-consumer",
-    "--",
-    "--registry-version",
-    version,
-  ]);
+  const deferRegistryConsumer =
+    process.env.GITHUB_ACTIONS === "true" &&
+    process.env.YURUCOMMU_DEFER_REGISTRY_CONSUMER === "1";
+  let registryConsumer = "PASSED";
+  if (deferRegistryConsumer) {
+    process.stdout.write(
+      "\n==> registry consumer readback deferred to unprivileged job\n",
+    );
+    registryConsumer = "DEFERRED_TO_UNPRIVILEGED_JOB";
+  } else {
+    process.stdout.write("\n==> registry consumer readback\n");
+    run(
+      "bun",
+      ["run", "check:packed-consumer", "--", "--registry-version", version],
+      { env: unprivilegedEnv },
+    );
+  }
 
   process.stdout.write(
     `\n${JSON.stringify(
@@ -257,7 +302,7 @@ try {
         version,
         packages: candidateRecord.packages,
         actions,
-        registryConsumer: "PASSED",
+        registryConsumer,
         status: "PUBLISHED",
       },
       null,

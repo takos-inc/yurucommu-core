@@ -33,11 +33,18 @@ realtime.get("/config", (c) => {
 
 realtime.post("/ticket", async (c) => {
   const actor = c.get("actor");
-  if (!actor) return c.json({ error: "unauthorized" }, 401);
+  const sessionKey = c.get("sessionKey");
+  const sessionExpiresAt = c.get("sessionExpiresAt");
+  if (!actor || !sessionKey || !sessionExpiresAt) {
+    return c.json({ error: "unauthorized" }, 401);
+  }
   if (!isRealtimeAvailable(c.env)) {
     return c.json({ error: "realtime_unavailable" }, 503);
   }
-  const ticket = await getRealtimeHub(c.env).mintTicket(actor.ap_id);
+  const ticket = await getRealtimeHub(c.env).mintTicket(actor.ap_id, {
+    sessionKey,
+    sessionExpiresAt,
+  });
   if (!ticket) return c.json({ error: "ticket_mint_failed" }, 500);
   return c.json({ ticket, actor_ap_id: actor.ap_id });
 });
@@ -50,7 +57,15 @@ realtime.get("/socket", async (c) => {
 
   const sessionActor = c.get("actor");
   if (sessionActor) {
-    return hub.upgrade(c.req.raw, sessionActor.ap_id, "session");
+    const sessionKey = c.get("sessionKey");
+    const sessionExpiresAt = c.get("sessionExpiresAt");
+    if (!sessionKey || !sessionExpiresAt) {
+      return c.json({ error: "unauthorized" }, 401);
+    }
+    return hub.upgrade(c.req.raw, sessionActor.ap_id, "session", undefined, {
+      sessionKey,
+      sessionExpiresAt,
+    });
   }
 
   const actorParam = c.req.query("actor")?.trim();

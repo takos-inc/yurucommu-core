@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lte, ne, or, sql } from "drizzle-orm";
 
 import {
   affectedRowCount,
@@ -165,15 +165,17 @@ export async function registerNotificationPusher(
   const sameActor = existing?.actorApId === actor.ap_id;
   // For `webpush` the pushkey is the subscription's p256dh, which is not a
   // bearer secret the way a native device token is. Another account may take
-  // the row over only by presenting the same subscription — its endpoint and
-  // auth secret — which is what the same browser signing in to a different
-  // account does. Anything else would let one account silence another's
-  // device by registering its p256dh.
+  // a `webpush` row over only by presenting the same `webpush` subscription —
+  // its endpoint and auth secret — which is what the same browser signing in to
+  // a different account does. Guard BOTH incoming `webpush` AND existing
+  // `webpush` rows so an `http` registration cannot hijack/silence a victim's
+  // Web Push subscription by reusing their non-secret p256dh.
   if (
-    webPush &&
     existing &&
     !sameActor &&
+    (webPush || existing.kind === "webpush") &&
     !(
+      webPush &&
       existing.kind === "webpush" &&
       existing.gatewayUrl === input.gatewayUrl &&
       parseStoredPusherData(existing.dataJson).auth === webPushAuth
@@ -218,20 +220,22 @@ export async function registerNotificationPusher(
         notificationPushers.appId,
         notificationPushers.pushkeyHash,
       ],
-      // The same rule inside the upsert, so a concurrent registration cannot
-      // slip a different subscription under the check above.
-      ...(webPush
-        ? {
-            setWhere: or(
-              eq(notificationPushers.actorApId, actor.ap_id),
-              and(
-                eq(notificationPushers.kind, "webpush"),
-                eq(notificationPushers.gatewayUrl, input.gatewayUrl),
-                sql`CASE WHEN json_valid(${notificationPushers.dataJson}) THEN json_extract(${notificationPushers.dataJson}, '$.auth') ELSE NULL END = ${webPushAuth}`,
-              ),
+      // The same rule inside the upsert, so a concurrent registration (of either
+      // kind) cannot overwrite another actor's `webpush` row without proving
+      // ownership of its endpoint + auth secret.
+      setWhere: webPush
+        ? or(
+            eq(notificationPushers.actorApId, actor.ap_id),
+            and(
+              eq(notificationPushers.kind, "webpush"),
+              eq(notificationPushers.gatewayUrl, input.gatewayUrl),
+              sql`CASE WHEN json_valid(${notificationPushers.dataJson}) THEN json_extract(${notificationPushers.dataJson}, '$.auth') ELSE NULL END = ${webPushAuth}`,
             ),
-          }
-        : {}),
+          )
+        : or(
+            eq(notificationPushers.actorApId, actor.ap_id),
+            ne(notificationPushers.kind, "webpush"),
+          ),
       set: {
         id: registrationId,
         actorApId: actor.ap_id,
@@ -263,8 +267,7 @@ export async function registerNotificationPusher(
     )
     .get();
   if (!row) {
-    if (webPush) throw new NotificationPusherConflictError();
-    throw new Error("Failed to register notification pusher");
+    throw new NotificationPusherConflictError();
   }
   const common: NotificationPusherRegistrationCommon = {
     id: row.id,

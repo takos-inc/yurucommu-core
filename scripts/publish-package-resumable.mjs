@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
@@ -17,6 +18,42 @@ const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 export const PUBLICATION_WAIT_BUDGET_MS = 20 * 60 * 1_000;
 export const PUBLICATION_POLL_INTERVAL_MS = 30 * 1_000;
 export const PUBLICATION_READ_TIMEOUT_MS = 15 * 1_000;
+
+const STRIPPED_CREDENTIAL_ENV_NAMES = new Set([
+  "ACTIONS_ID_TOKEN_REQUEST_URL",
+  "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+  "ACTIONS_RUNTIME_TOKEN",
+  "ACTIONS_RUNTIME_URL",
+  "ACTIONS_CACHE_URL",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "NPM_TOKEN",
+  "NODE_AUTH_TOKEN",
+  "NPM_CONFIG_USERCONFIG",
+]);
+
+/**
+ * Return a shallow copy of `env` stripped of GitHub OIDC, Actions runtime, and
+ * npm authentication credentials so unprivileged verification subprocesses
+ * cannot mint publish tokens or touch registry auth state.
+ */
+export function stripPublishCredentials(env = process.env) {
+  const sanitized = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (STRIPPED_CREDENTIAL_ENV_NAMES.has(key)) continue;
+    if (/^npm_config_.*(?:_auth|token|password|key)/iu.test(key)) continue;
+    sanitized[key] = value;
+  }
+  return sanitized;
+}
+
+/** Compute the npm-compatible sha512 SRI integrity of a local tarball file. */
+export async function computeTarballIntegrity(tarballPath) {
+  const bytes = await readFile(tarballPath);
+  const digest = createHash("sha512").update(bytes).digest("base64");
+  return `sha512-${digest}`;
+}
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -223,9 +260,21 @@ export async function preparePackageCandidate(
 export async function publishPreparedPackage(candidate, dependencies = {}) {
   const readIntegrity =
     dependencies.publishedPackageIntegrity ?? publishedPackageIntegrity;
+  const readLocalTarballIntegrity =
+    dependencies.readLocalTarballIntegrity ?? computeTarballIntegrity;
   const runCommand = dependencies.runCommand ?? run;
   const verifyIntegrity =
     dependencies.verifyPublishedIntegrity ?? verifyPublishedIntegrity;
+  // Re-verify the local tarball on disk right before consulting or mutating
+  // npm so any post-pack tampering fails closed before `npm publish` runs.
+  const actualLocalIntegrity = await readLocalTarballIntegrity(
+    candidate.tarballPath,
+  );
+  if (actualLocalIntegrity !== candidate.integrity) {
+    throw new Error(
+      `local tarball integrity ${actualLocalIntegrity} for ${candidate.packageName}@${candidate.version} does not match prepared integrity ${candidate.integrity}`,
+    );
+  }
   // Re-read immediately before the mutation. A concurrent publisher may have
   // created this version since preparation; only exact bytes are resumable.
   const currentIntegrity = await readIntegrity(

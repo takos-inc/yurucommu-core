@@ -220,8 +220,8 @@ export function passesPostVisibilitySync(
   if (obj.type === "Story") {
     if (viewerApId && obj.attributedTo === viewerApId) return true; // own story
     if (obj.endTime && obj.endTime <= now) return false; // expired → revoked
+    if (!viewerApId) return false; // Stories are never anonymously readable
     if (obj.communityApId) return true; // members gate applied by caller
-    if (!viewerApId) return false;
     return isAcceptedFollower(obj.attributedTo); // personal → followers reach
   }
 
@@ -306,12 +306,19 @@ export async function canViewerReadObjectFull(
     if (obj.endTime && obj.endTime <= now) return false;
   }
 
-  // Private-community membership gate first (non-community objects short to true).
+  // Private-community and community-Story membership gate first (non-community
+  // objects short to true). Passing `type` ensures community Stories require
+  // membership even in visibility="public" communities and record that
+  // membership requirement in `communityAdmission.memberCommunity`.
   let communityAdmission: CommunityReadAdmission | null = null;
   if (
     !(await canViewerReadObject(
       db,
-      { audienceJson: obj.audienceJson, communityApId: obj.communityApId },
+      {
+        audienceJson: obj.audienceJson,
+        communityApId: obj.communityApId,
+        type: obj.type,
+      },
       viewerApId,
       (admission) => {
         communityAdmission = admission;

@@ -38,6 +38,7 @@ import {
   projectedCommunityMemberCountSql,
 } from "./community-read-view.ts";
 import { reapReplacedMediaUrl } from "../../lib/object-delete-cascade.ts";
+import { hasForeignMediaReference } from "../../lib/media-ownership.ts";
 import { communityIconDeletionIntent } from "../../lib/media-deletion-claims.ts";
 
 /**
@@ -535,6 +536,13 @@ communitiesRouter.patch("/:identifier/settings", async (c) => {
       return c.json(
         { error: "icon_url must reference your own uploaded media" },
         400,
+      );
+    } else if (
+      await hasForeignMediaReference(db, actor.ap_id, body.icon_url.trim())
+    ) {
+      return c.json(
+        { error: "icon_url cannot reference another account's media" },
+        403,
       );
     } else {
       updates.iconUrl = body.icon_url.trim();
