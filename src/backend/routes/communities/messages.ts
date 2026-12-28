@@ -30,6 +30,7 @@ import {
   type ChatAttachment,
   validateChatAttachments,
 } from "../../lib/attachments.ts";
+import { hasForeignMediaReference } from "../../lib/media-ownership.ts";
 import {
   communityRequiresMembership,
   MEMBERSHIP_REQUIRED_VISIBILITIES,
@@ -54,6 +55,7 @@ import {
 import {
   communityWhere,
   fetchCommunityId,
+  isMemberBanned,
   managerRoles,
   memberWhere,
   resolveCommunityApId,
@@ -350,6 +352,15 @@ messagesRouter.post(
       return c.json({ error: attachmentsResult.error }, 400);
     }
     const attachments = attachmentsResult.attachments;
+    if (
+      attachments.length > 0 &&
+      (await hasForeignMediaReference(db, actor.ap_id, attachments))
+    ) {
+      return c.json(
+        { error: "Attachments cannot reference another account's media" },
+        403,
+      );
+    }
 
     // Guard non-string content before .trim() (else TypeError → 500). An
     // attachment-only message (image send) carries no text.
@@ -383,6 +394,15 @@ messagesRouter.post(
       .get();
     if (!community) {
       return c.json({ error: "Community not found" }, 404);
+    }
+
+    // Enforce durable community bans across all visibility and post_policy modes
+    // (including public communities with post_policy="anyone").
+    if (await isMemberBanned(db, community.apId, actor.ap_id)) {
+      return c.json(
+        { error: "You have been removed from this community" },
+        403,
+      );
     }
 
     const membership = await db

@@ -181,6 +181,8 @@ export type Env = {
 
 export type Variables = {
   actor: Actor | null;
+  sessionKey?: string | null;
+  sessionExpiresAt?: string | null;
   db: Database;
   /** Internal app-instance identity used to isolate in-memory cache fallback. */
   cacheNamespace?: object;

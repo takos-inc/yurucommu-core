@@ -19,11 +19,20 @@ import {
 } from "./errors.ts";
 import { reconcileActorUploadAttempts } from "./media-upload-lifecycle.ts";
 import { purgeActorMediaUploads, teardownActor } from "./account-teardown.ts";
+import {
+  configuredAppUrl,
+  withRequiredBackgroundPublicOrigin,
+} from "../runtime/public-origin.ts";
+import { revokeRealtimeActorBestEffort } from "../runtime/realtime-hub.ts";
 
 // A lease is an execution fence, never the lifetime of a deletion reservation.
 // Expired operations remain in account_deletions and are acquired by a new
 // request or retention worker without making any target writable again.
 const LEASE_MS = 2 * 60 * 1000;
+// Backoff applied when background retention fails to resume an operation so
+// one permanently failing deletion cannot sit at the front of the queue and
+// starve every other abandoned deletion.
+const RESUME_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
 const RETENTION_LIMIT = 2;
 
 type Operation = typeof accountDeletions.$inferSelect;
@@ -275,10 +284,14 @@ function guardedOperationDb(
   });
 }
 
-async function releaseLease(db: Database, operation: Operation): Promise<void> {
+async function releaseLease(
+  db: Database,
+  operation: Operation,
+  retryAt: string = new Date().toISOString(),
+): Promise<void> {
   await db
     .update(accountDeletions)
-    .set({ leaseExpiresAt: new Date(0).toISOString() })
+    .set({ leaseExpiresAt: retryAt })
     .where(
       and(
         eq(accountDeletions.id, operation.id),
@@ -391,6 +404,11 @@ async function runOperation(
       sql`DELETE FROM account_deletions WHERE id = ${operation.id}`,
     ) as D1Statement,
   ]);
+  await Promise.all(
+    targets.map((target) =>
+      revokeRealtimeActorBestEffort(env, target.actorApId),
+    ),
+  );
 }
 
 /** Return `busy` for an overlapping lease; preserve the durable plan on error. */
@@ -493,17 +511,37 @@ export async function resumeAbandonedAccountDeletions(
     .where(lte(accountDeletions.leaseExpiresAt, new Date().toISOString()))
     .orderBy(asc(accountDeletions.leaseExpiresAt))
     .limit(Math.max(0, Math.min(limit, RETENTION_LIMIT)));
+  if (candidates.length === 0) return 0;
+
+  // Ensure a valid public origin is available before resuming any teardown so
+  // KV-pinned deployments without APP_URL never mint `undefined/ap/activities/...`
+  // or misclassify local followers as remote.
+  const resolvedEnv = configuredAppUrl(env)
+    ? env
+    : await withRequiredBackgroundPublicOrigin(env);
+
   let completed = 0;
+  const errors: unknown[] = [];
   for (const candidate of candidates) {
     const claimed = await claimExpiredOperation(db, candidate);
     if (!claimed) continue;
     try {
-      await runOperation(db, env, claimed);
+      await runOperation(db, resolvedEnv, claimed);
       completed += 1;
     } catch (error) {
-      await releaseLease(db, claimed);
-      throw error;
+      const retryAt = new Date(
+        Date.now() + RESUME_FAILURE_BACKOFF_MS,
+      ).toISOString();
+      await releaseLease(db, claimed, retryAt);
+      errors.push(error);
     }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) {
+    throw new AggregateError(
+      errors,
+      `Failed to resume ${errors.length} abandoned account deletions`,
+    );
   }
   return completed;
 }

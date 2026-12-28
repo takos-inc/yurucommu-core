@@ -527,4 +527,106 @@ describe("RealtimeStreamActor candidate", () => {
     });
     expect(h.db.query("SELECT * FROM realtime_events").all()).toEqual([]);
   });
+
+  test("binds accepted sockets in private SQL, enforces session revocation/expiry, and keeps socket attachments untouched", async () => {
+    const h = harness();
+    const futureExp = new Date(Date.now() + 60_000).toISOString();
+
+    const mintResA = await h.fetch(
+      request("_ticket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionKey: "actor-sess-a",
+          sessionExpiresAt: futureExp,
+        }),
+      }),
+    );
+    expect(mintResA.status).toBe(200);
+    const { ticket: ticketA } = (await mintResA.json()) as { ticket: string };
+
+    const mintResB = await h.fetch(
+      request("_ticket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionKey: "actor-sess-b",
+          sessionExpiresAt: futureExp,
+        }),
+      }),
+    );
+    const { ticket: ticketB } = (await mintResB.json()) as { ticket: string };
+
+    // Accept socket for session A via ticket and socket for session B via session headers.
+    expect(
+      (
+        await h.fetch(
+          request("_ws", {
+            headers: {
+              Upgrade: "websocket",
+              "X-Realtime-Auth": "ticket",
+              "X-Realtime-Ticket": ticketA,
+            },
+          }),
+        )
+      ).status,
+    ).toBe(204);
+    expect(
+      (
+        await h.fetch(
+          request("_ws", {
+            headers: {
+              Upgrade: "websocket",
+              "X-Realtime-Auth": "session",
+              "X-Realtime-Session-Key": "actor-sess-b",
+              "X-Realtime-Session-Expires-At": futureExp,
+            },
+          }),
+        )
+      ).status,
+    ).toBe(204);
+    expect(h.sockets).toHaveLength(2);
+    const [sockA, sockB] = h.sockets;
+    const readA = spyOn(sockA!, "getAttachment");
+    const writeA = spyOn(sockA!, "setAttachment");
+
+    // Revoke session A: closes sockA and removes its SQL binding; sockB stays live.
+    const revokeRes = await h.fetch(
+      request("_revoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionKey: "actor-sess-a" }),
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(sockA!.closed).toBe(true);
+    expect(sockB!.closed).toBe(false);
+    expect(readA).not.toHaveBeenCalled();
+    expect(writeA).not.toHaveBeenCalled();
+
+    // Ticket B was not revoked and still works.
+    expect(
+      (
+        await h.fetch(
+          request("_ws", {
+            headers: {
+              Upgrade: "websocket",
+              "X-Realtime-Auth": "ticket",
+              "X-Realtime-Ticket": ticketB,
+            },
+          }),
+        )
+      ).status,
+    ).toBe(204);
+
+    // Expire sockB directly in SQL and verify emit closes it instead of delivering.
+    h.db
+      .query(
+        "UPDATE realtime_socket_sessions SET expires_at = ? WHERE socket_id = ?",
+      )
+      .run(Date.now() - 1000, sockB!.id);
+    await h.fetch(emitRequest());
+    expect(sockB!.closed).toBe(true);
+    expect(sockB!.frames).toEqual([]);
+  });
 });

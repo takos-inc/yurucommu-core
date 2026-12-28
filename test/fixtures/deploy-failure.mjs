@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { appendFileSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
 
 const directory = process.env.YURUCOMMU_TEST_RELEASE_DIR;
@@ -38,20 +39,27 @@ function runCommand(command, args) {
       return;
     }
     case "bun":
+      assert.equal(process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, undefined);
+      assert.equal(process.env.ACTIONS_ID_TOKEN_REQUEST_URL, undefined);
+      assert.equal(process.env.NPM_TOKEN, undefined);
+      assert.equal(process.env.NODE_AUTH_TOKEN, undefined);
       if (args[1] === "check") {
         assert.deepEqual(args, ["run", "check"]);
         trace("complete gate");
       } else {
-        assert.deepEqual(args.slice(0, 4), [
+        assert.deepEqual(args.slice(0, 5), [
           "run",
           "check:packed-consumer",
           "--",
+          "--offline",
           "--core-tarball",
         ]);
-        assert.equal(args[5], "--api-tarball");
-        assert.equal(args.length, 7);
-        assertFixturePath(args[4]);
-        assertFixturePath(args[6]);
+        assert.equal(args[6], "--api-tarball");
+        assert.equal(args.length, 8);
+        assertFixturePath(args[5]);
+        assertFixturePath(args[7]);
+        assert.equal(statSync(args[5]).mode & 0o222, 0);
+        assert.equal(statSync(args[7]).mode & 0o222, 0);
         trace("exact tarball check");
       }
       return;
@@ -79,11 +87,15 @@ function runCommand(command, args) {
       const { name } = JSON.parse(readFileSync("package.json", "utf8"));
       assert([core.name, api.name].includes(name));
       const member = name === core.name ? "core" : "api";
+      const tarballPath = join(args[4], `${member}.tgz`);
+      const tarballBytes = Buffer.from(`fixture-tarball:${member}:${version}`);
+      writeFileSync(tarballPath, tarballBytes);
+      const integrity = `sha512-${createHash("sha512").update(tarballBytes).digest("base64")}`;
       process.stdout.write(
         JSON.stringify([
           {
             filename: `${member}.tgz`,
-            integrity: `sha512-fixture-${member}`,
+            integrity,
             files: [{ path: "package.json" }],
           },
         ]),

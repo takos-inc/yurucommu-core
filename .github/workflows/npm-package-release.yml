@@ -32,6 +32,7 @@ jobs:
       YURUCOMMU_NPM_RELEASE_ENVIRONMENT: npm-release
       YURUCOMMU_EXPECTED_RELEASE_TAG: ${{ inputs.release_tag }}
       YURUCOMMU_EXPECTED_RELEASE_SHA: ${{ inputs.expected_sha }}
+      YURUCOMMU_DEFER_REGISTRY_CONSUMER: "1"
     steps:
       - name: Validate manual input syntax before checkout
         shell: bash
@@ -76,3 +77,46 @@ jobs:
 
       - name: Publish only through the owning package-family entrypoint
         run: bun run deploy -- yurucommu-package-family
+
+  verify-registry-consumer:
+    needs: publish
+    if: github.ref == 'refs/heads/main' && github.repository == 'takos-inc/yurucommu-core'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+      YURUCOMMU_EXPECTED_RELEASE_TAG: ${{ inputs.release_tag }}
+      YURUCOMMU_EXPECTED_RELEASE_SHA: ${{ inputs.expected_sha }}
+    steps:
+      - name: Validate manual input syntax before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$YURUCOMMU_EXPECTED_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          [[ "$YURUCOMMU_EXPECTED_RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pinned: v6.0.2 (2026)
+        with:
+          ref: ${{ inputs.expected_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # pinned: v4.4.0 (2026)
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # pinned: v2.0.2
+        with:
+          bun-version: 1.4.3
+
+      - name: Install exact locked dependencies without release cache
+        run: bun install --frozen-lockfile
+
+      - name: Verify published packages from npm in an unprivileged job
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run check:packed-consumer -- --registry-version "${YURUCOMMU_EXPECTED_RELEASE_TAG#v}"

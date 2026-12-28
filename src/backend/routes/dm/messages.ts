@@ -62,6 +62,7 @@ import {
   type SenderInfo,
 } from "./message-page.ts";
 import { validateChatAttachments } from "../../lib/attachments.ts";
+import { hasForeignMediaReference } from "../../lib/media-ownership.ts";
 import { logger } from "../../lib/logger.ts";
 import { isActorBlockedStrict } from "../../lib/blocklist.ts";
 import { activityDeleteCascadeStatements } from "../../lib/activity-delete-cascade.ts";
@@ -424,6 +425,15 @@ dm.post("/user/:encodedApId/messages", async (c) => {
     return c.json({ error: attachmentsResult.error }, 400);
   }
   const attachments = attachmentsResult.attachments as Attachment[];
+  if (
+    attachments.length > 0 &&
+    (await hasForeignMediaReference(db, actor.ap_id, attachments))
+  ) {
+    return c.json(
+      { error: "Attachments cannot reference another account's media" },
+      403,
+    );
+  }
 
   // An attachment-only message (LINE-style image send) carries no text.
   const contentOrError = validateContent(body.content, attachments.length > 0);

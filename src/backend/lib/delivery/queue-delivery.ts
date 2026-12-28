@@ -9,7 +9,9 @@ import type { Bulkhead } from "./bulkhead.ts";
 import type { Database } from "../../../db/index.ts";
 import {
   and,
+  asc,
   eq,
+  gt,
   isNull,
   lt,
   lte,
@@ -23,10 +25,15 @@ import {
   affectedRowCount,
   actors,
   communities,
+  deliveryEndpointRecipients,
   deliveryQueue,
   instanceActor,
 } from "../../../db/index.ts";
 import { signRequest } from "../../lib/ap-signing.ts";
+import {
+  filterBlockedActorApIdsStrict,
+  isDomainBlockedStrict,
+} from "../../lib/blocklist.ts";
 import { fetchWithTimeout } from "../../lib/federation-fetch.ts";
 import { emitMetric } from "./metrics.ts";
 import { logger } from "../logger.ts";
@@ -383,6 +390,52 @@ export async function processDeliverEndpoint(
     if (affectedRowCount(claim) === 0) {
       message.ack();
       return;
+    }
+
+    // Re-evaluate operator blocklist authority right before signing/sending so
+    // an actor or domain block applied AFTER enqueue/retry cannot be bypassed
+    // by already-queued or retrying jobs.
+    if (await isDomainBlockedStrict(db, endpoint)) {
+      await failJob(db, job.id, "blocked_domain", message, ownership);
+      return;
+    }
+    const firstRecipient = await db
+      .select({ actorApId: deliveryEndpointRecipients.recipientActorApId })
+      .from(deliveryEndpointRecipients)
+      .where(eq(deliveryEndpointRecipients.deliveryJobId, job.id))
+      .limit(1)
+      .get();
+    if (firstRecipient) {
+      let hasUnblockedRecipient = false;
+      let cursor: string | null = null;
+      while (!hasUnblockedRecipient) {
+        const page = await db
+          .select({ actorApId: deliveryEndpointRecipients.recipientActorApId })
+          .from(deliveryEndpointRecipients)
+          .where(
+            cursor === null
+              ? eq(deliveryEndpointRecipients.deliveryJobId, job.id)
+              : and(
+                  eq(deliveryEndpointRecipients.deliveryJobId, job.id),
+                  gt(deliveryEndpointRecipients.recipientActorApId, cursor),
+                ),
+          )
+          .orderBy(asc(deliveryEndpointRecipients.recipientActorApId))
+          .limit(90);
+        if (page.length === 0) break;
+        const recipientIds = page.map((row) => row.actorApId);
+        const blocked = await filterBlockedActorApIdsStrict(db, recipientIds);
+        if (recipientIds.some((id) => !blocked.has(id))) {
+          hasUnblockedRecipient = true;
+          break;
+        }
+        cursor = recipientIds[recipientIds.length - 1]!;
+        if (page.length < 90) break;
+      }
+      if (!hasUnblockedRecipient) {
+        await failJob(db, job.id, "blocked_actor", message, ownership);
+        return;
+      }
     }
 
     const activity = await db

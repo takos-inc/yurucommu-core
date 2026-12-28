@@ -628,3 +628,162 @@ describe("/api/realtime routes", () => {
     expect(socket.status).toBe(503);
   });
 });
+
+describe("RealtimeStreamDO session revocation and expiry", () => {
+  class AttachableFakeSocket extends FakeSocket {
+    private attachment: unknown = null;
+    closeCode?: number;
+    closeReason?: string;
+
+    serializeAttachment(value: unknown): void {
+      this.attachment = value;
+    }
+    deserializeAttachment(): unknown {
+      return this.attachment;
+    }
+    override close(code?: number, reason?: string): void {
+      this.closeCode = code;
+      this.closeReason = reason;
+      super.close();
+    }
+  }
+
+  test("revokes pending tickets and closes only sockets bound to the revoked session, plus enforces session expiry and account wipe", async () => {
+    const sockets: AttachableFakeSocket[] = [];
+    const state = {
+      storage: new FakeStorage(),
+      acceptWebSocket(ws: AttachableFakeSocket) {
+        sockets.push(ws);
+      },
+      getWebSockets() {
+        return sockets.filter((s) => !s.closed);
+      },
+    };
+    const streamDo = new RealtimeStreamDO(state as never);
+
+    // Seed two accepted sockets simulating hibernated DO WebSockets with
+    // serialized session attachments (session A and session B) plus an expired
+    // session C.
+    const futureExp = Date.now() + 60_000;
+    const sockA = new AttachableFakeSocket();
+    sockA.serializeAttachment({ sessionKey: "sess-a", expiresAtMs: futureExp });
+    const sockB = new AttachableFakeSocket();
+    sockB.serializeAttachment({ sessionKey: "sess-b", expiresAtMs: futureExp });
+    const sockExpired = new AttachableFakeSocket();
+    sockExpired.serializeAttachment({
+      sessionKey: "sess-expired",
+      expiresAtMs: Date.now() - 1000,
+    });
+    sockets.push(sockA, sockB, sockExpired);
+
+    // Mint tickets bound to session A and session B.
+    const ticketARes = await streamDo.fetch(
+      new Request("https://realtime-do/_ticket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionKey: "sess-a",
+          sessionExpiresAt: new Date(futureExp).toISOString(),
+        }),
+      }),
+    );
+    expect(ticketARes.status).toBe(200);
+    const { ticket: ticketA } = (await ticketARes.json()) as { ticket: string };
+
+    const ticketBRes = await streamDo.fetch(
+      new Request("https://realtime-do/_ticket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionKey: "sess-b",
+          sessionExpiresAt: new Date(futureExp).toISOString(),
+        }),
+      }),
+    );
+    expect(ticketBRes.status).toBe(200);
+    const { ticket: ticketB } = (await ticketBRes.json()) as { ticket: string };
+
+    // Minting a ticket for an already-expired session is refused.
+    const expiredTicketRes = await streamDo.fetch(
+      new Request("https://realtime-do/_ticket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionKey: "sess-expired",
+          sessionExpiresAt: new Date(Date.now() - 1000).toISOString(),
+        }),
+      }),
+    );
+    expect(expiredTicketRes.status).toBe(401);
+
+    // Expired socket cannot replay buffered events via hello and is closed.
+    await streamDo.webSocketMessage(
+      sockExpired,
+      JSON.stringify({ t: "hello" }),
+    );
+    expect(sockExpired.closed).toBe(true);
+    expect(sockExpired.closeCode).toBe(4001);
+    expect(sockExpired.frames).toEqual([]);
+
+    // Revoke session A: closes sockA and revokes ticketA, leaving sockB & ticketB intact.
+    const revokeRes = await streamDo.fetch(
+      new Request("https://realtime-do/_revoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionKey: "sess-a" }),
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(sockA.closed).toBe(true);
+    expect(sockA.closeCode).toBe(4001);
+    expect(sockB.closed).toBe(false);
+
+    // ticketA is rejected; ticketB still passes auth (reaches WebSocketPair).
+    const useTicketA = await streamDo.fetch(
+      new Request("https://realtime-do/_ws", {
+        headers: {
+          Upgrade: "websocket",
+          "X-Realtime-Auth": "ticket",
+          "X-Realtime-Ticket": ticketA,
+        },
+      }),
+    );
+    expect(useTicketA.status).toBe(401);
+
+    await expect(
+      streamDo.fetch(
+        new Request("https://realtime-do/_ws", {
+          headers: {
+            Upgrade: "websocket",
+            "X-Realtime-Auth": "ticket",
+            "X-Realtime-Ticket": ticketB,
+          },
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // Emitting delivers only to active sockB.
+    const emitRes = await streamDo.fetch(
+      new Request("https://realtime-do/_emit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "notification.new", data: {} }),
+      }),
+    );
+    expect(emitRes.status).toBe(200);
+    expect(sockA.frames).toEqual([]);
+    expect(sockB.frames).toHaveLength(1);
+
+    // Account-wide revoke closes remaining sockets and clears buffered events.
+    const revokeAll = await streamDo.fetch(
+      new Request("https://realtime-do/_revoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ all: true }),
+      }),
+    );
+    expect(revokeAll.status).toBe(200);
+    expect(sockB.closed).toBe(true);
+    expect((await state.storage.list({ prefix: "evt:" })).size).toBe(0);
+  });
+});

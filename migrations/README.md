@@ -16,6 +16,13 @@ SQL migrations for the yurucommu social engine. Deployable product repos
 
 ## Naming convention
 
+Migration 0042 scopes `objects` media-reference triggers to local objects
+(`is_local = 1`) and removes existing remote-object (`is_local = 0`) rows from
+`media_staged_references` and `media_staged_ambiguity`, so inbound federated
+objects cannot pin local R2 blobs or block local media/account deletion. Apply
+before serving the corresponding engine with old writers closed; preserve state
+and repair forward rather than downgrading triggers.
+
 Migration 0041 adds owner-scoped RTC history while preserving the applied
 history table and rows. Reads merge retained own rows; a lifecycle write
 imports only its own legacy metadata in one statement. Apply before serving

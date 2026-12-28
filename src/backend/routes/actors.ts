@@ -68,6 +68,7 @@ import {
 import { listFollowRelation } from "./actors-follow-relations.ts";
 import { registerActorPersonalModerationRoutes } from "./actor-personal-moderation-routes.ts";
 import { reapReplacedMediaUrl } from "../lib/object-delete-cascade.ts";
+import { hasForeignMediaReference } from "../lib/media-ownership.ts";
 import { safeUrlJoin } from "../lib/activitypub-helpers.ts";
 import { isActorBlockedStrict } from "../lib/blocklist.ts";
 import { encodeFeedCursor, feedCursorWhere } from "../lib/feed-cursor.ts";
@@ -671,6 +672,18 @@ actorsRoute.put("/me", async (c) => {
   }
 
   const db = c.get("db");
+  if (
+    (updates.iconUrl || updates.headerUrl) &&
+    (await hasForeignMediaReference(db, actor.ap_id, [
+      updates.iconUrl ?? null,
+      updates.headerUrl ?? null,
+    ]))
+  ) {
+    return c.json(
+      { error: "Profile image URL cannot reference another account's media" },
+      403,
+    );
+  }
 
   // The `actor` context snapshot predates the new columns, so to federate a
   // faithful Person we read the currently persisted values when the request

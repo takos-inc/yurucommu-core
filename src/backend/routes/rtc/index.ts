@@ -21,6 +21,7 @@ import type { Env, Variables } from "../../types.ts";
 import { actors } from "../../../db/index.ts";
 import { verifyHttpSignature } from "../../lib/ap-verify.ts";
 import {
+  canonicalizeActivityPubActorId,
   isActorMismatch,
   signingActorFromKeyId,
 } from "../../lib/activitypub-actor-identity.ts";
@@ -68,26 +69,37 @@ rtc.post("/ap/rtc/signal", async (c) => {
   const envelope = parseRtcSignalEnvelope(parsed);
   if (!envelope) return c.json({ error: "bad_envelope" }, 400);
 
-  // The HTTP-Signature signer must own the claimed `from` actor.
-  if (isActorMismatch(signingActorFromKeyId(sig.keyId), envelope.from)) {
+  // The HTTP-Signature signer must own the claimed `from` actor. Overwrite
+  // `envelope.from` with the canonical verified signer so operator/personal
+  // blocklists and downstream signaling never observe unnormalized variants
+  // (e.g. dot-segments, empty '?', backslashes, or ':0443').
+  const signingActor = signingActorFromKeyId(sig.keyId);
+  if (isActorMismatch(signingActor, envelope.from)) {
     return c.json({ error: "signer_mismatch" }, 403);
   }
+  const canonicalFrom = signingActor
+    ? canonicalizeActivityPubActorId(signingActor)
+    : null;
+  if (!canonicalFrom) {
+    return c.json({ error: "signer_mismatch" }, 403);
+  }
+  const canonicalEnvelope = { ...envelope, from: canonicalFrom };
 
   // The recipient must be a local actor served by this instance.
   const local = await db.query.actors.findFirst({
-    where: eq(actors.apId, envelope.to),
+    where: eq(actors.apId, canonicalEnvelope.to),
     columns: { apId: true },
   });
   if (!local) return c.json({ error: "unknown_recipient" }, 404);
 
   // Never ring for a sender the local owner has blocked; drop silently.
   if (
-    (await isActorBlockedStrict(db, envelope.from)) ||
-    (await personalActorIsBlockedBy(db, envelope.to, envelope.from))
+    (await isActorBlockedStrict(db, canonicalFrom)) ||
+    (await personalActorIsBlockedBy(db, canonicalEnvelope.to, canonicalFrom))
   )
     return c.body(null, 204);
 
-  await getSignalingHub(c.env).deliver(envelope.to, envelope);
+  await getSignalingHub(c.env).deliver(canonicalEnvelope.to, canonicalEnvelope);
   return c.body(null, 204);
 });
 

@@ -24,6 +24,11 @@ import { tryRegisterWaitUntil, type WaitUntilCarrier } from "./wait-until.ts";
 
 const log = logger.child({ component: "realtime.hub" });
 
+export interface RealtimeSessionBinding {
+  readonly sessionKey: string;
+  readonly sessionExpiresAt: string;
+}
+
 export interface IRealtimeHub {
   /** Forward a browser WebSocket upgrade to `actorApId`'s stream (101). */
   upgrade(
@@ -31,15 +36,23 @@ export interface IRealtimeHub {
     actorApId: string,
     auth: "session" | "ticket",
     ticket?: string,
+    session?: RealtimeSessionBinding,
   ): Promise<Response>;
   /** Mint a one-time short-lived WS ticket inside the user's stream DO. */
-  mintTicket(actorApId: string): Promise<string | null>;
+  mintTicket(
+    actorApId: string,
+    session?: RealtimeSessionBinding,
+  ): Promise<string | null>;
   /** Push one event to `actorApId`'s live sockets (best-effort). */
   emit(
     actorApId: string,
     type: string,
     data: Record<string, unknown>,
   ): Promise<void>;
+  /** Revoke outstanding tickets and close live sockets bound to one session. */
+  revokeSession(actorApId: string, sessionKey: string): Promise<void>;
+  /** Revoke all tickets, close all sockets, and clear buffered events for an actor. */
+  revokeActor(actorApId: string): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -57,10 +70,19 @@ class CloudflareRealtimeHub implements IRealtimeHub {
     actorApId: string,
     auth: "session" | "ticket",
     ticket?: string,
+    session?: RealtimeSessionBinding,
   ): Promise<Response> {
     const headers = new Headers(request.headers);
+    headers.delete("X-Realtime-Auth");
+    headers.delete("X-Realtime-Ticket");
+    headers.delete("X-Realtime-Session-Key");
+    headers.delete("X-Realtime-Session-Expires-At");
     headers.set("X-Realtime-Auth", auth);
     if (ticket) headers.set("X-Realtime-Ticket", ticket);
+    if (session) {
+      headers.set("X-Realtime-Session-Key", session.sessionKey);
+      headers.set("X-Realtime-Session-Expires-At", session.sessionExpiresAt);
+    }
     const forwarded = new Request("https://realtime-do/_ws", {
       method: "GET",
       headers,
@@ -70,10 +92,19 @@ class CloudflareRealtimeHub implements IRealtimeHub {
     ) as unknown as Promise<Response>;
   }
 
-  async mintTicket(actorApId: string): Promise<string | null> {
+  async mintTicket(
+    actorApId: string,
+    session?: RealtimeSessionBinding,
+  ): Promise<string | null> {
     const response = await this.stub(actorApId).fetch(
       "https://realtime-do/_ticket",
-      { method: "POST" },
+      session
+        ? {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(session),
+          }
+        : { method: "POST" },
     );
     if (!response.ok) return null;
     const body = (await response.json()) as { ticket?: unknown };
@@ -98,6 +129,22 @@ class CloudflareRealtimeHub implements IRealtimeHub {
       body,
     });
   }
+
+  async revokeSession(actorApId: string, sessionKey: string): Promise<void> {
+    await this.stub(actorApId).fetch("https://realtime-do/_revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionKey }),
+    });
+  }
+
+  async revokeActor(actorApId: string): Promise<void> {
+    await this.stub(actorApId).fetch("https://realtime-do/_revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ all: true }),
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -120,6 +167,14 @@ class NullRealtimeHub implements IRealtimeHub {
 
   async emit(): Promise<void> {
     // no-op: clients poll
+  }
+
+  async revokeSession(): Promise<void> {
+    // no-op
+  }
+
+  async revokeActor(): Promise<void> {
+    // no-op
   }
 }
 
@@ -168,6 +223,39 @@ export async function emitRealtimeBestEffort(
       }
     }),
   );
+}
+
+/** Revoke realtime tickets and sockets bound to a single session (best-effort). */
+export async function revokeRealtimeSessionBestEffort(
+  env: Env,
+  actorApId: string,
+  sessionKey: string,
+): Promise<void> {
+  if (!isRealtimeAvailable(env) || !actorApId || !sessionKey) return;
+  try {
+    await getRealtimeHub(env).revokeSession(actorApId, sessionKey);
+  } catch (error) {
+    log.warn("Realtime session revocation failed", {
+      event: "realtime.revoke_session_failed",
+      error,
+    });
+  }
+}
+
+/** Revoke all realtime tickets, sockets, and buffered events for an actor (best-effort). */
+export async function revokeRealtimeActorBestEffort(
+  env: Env,
+  actorApId: string,
+): Promise<void> {
+  if (!isRealtimeAvailable(env) || !actorApId) return;
+  try {
+    await getRealtimeHub(env).revokeActor(actorApId);
+  } catch (error) {
+    log.warn("Realtime actor revocation failed", {
+      event: "realtime.revoke_actor_failed",
+      error,
+    });
+  }
 }
 
 /**

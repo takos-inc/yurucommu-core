@@ -21,9 +21,18 @@ export interface OneTimeTicketOptions {
   now?: () => number;
 }
 
-interface StoredTicket {
+export interface OneTimeTicketMintOptions<
+  TMetadata extends Record<string, unknown> = Record<string, unknown>,
+> extends OneTimeTicketOptions {
+  metadata?: TMetadata;
+}
+
+interface StoredTicket<
+  TMetadata extends Record<string, unknown> = Record<string, unknown>,
+> {
   hash: string;
   expiresAt: number;
+  metadata?: TMetadata;
 }
 
 const DEFAULT_TTL_MS = 60_000;
@@ -64,9 +73,11 @@ async function timingSafeEqualStrings(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
-export async function mintOneTimeTicket(
+export async function mintOneTimeTicket<
+  TMetadata extends Record<string, unknown> = Record<string, unknown>,
+>(
   storage: OneTimeTicketStorage,
-  options: OneTimeTicketOptions,
+  options: OneTimeTicketMintOptions<TMetadata>,
 ): Promise<string> {
   const ticket =
     crypto.randomUUID().replaceAll("-", "") +
@@ -76,7 +87,9 @@ export async function mintOneTimeTicket(
   const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
   const maxOutstanding = options.maxOutstanding ?? DEFAULT_MAX_OUTSTANDING;
 
-  const stored = await storage.list<StoredTicket>({ prefix: options.prefix });
+  const stored = await storage.list<StoredTicket<TMetadata>>({
+    prefix: options.prefix,
+  });
   const live = [...stored.entries()]
     .filter(([, value]) => value.expiresAt > now)
     .sort((a, b) => a[1].expiresAt - b[1].expiresAt);
@@ -90,11 +103,36 @@ export async function mintOneTimeTicket(
     await storage.delete(oldestKey);
   }
 
-  await storage.put(`${options.prefix}${hash}`, {
+  const record: StoredTicket<TMetadata> = {
     hash,
     expiresAt: now + ttlMs,
-  } satisfies StoredTicket);
+    ...(options.metadata ? { metadata: options.metadata } : {}),
+  };
+  await storage.put(`${options.prefix}${hash}`, record);
   return ticket;
+}
+
+export async function consumeOneTimeTicketWithMetadata<
+  TMetadata extends Record<string, unknown> = Record<string, unknown>,
+>(
+  storage: OneTimeTicketStorage,
+  ticket: string,
+  options: OneTimeTicketOptions,
+): Promise<{ valid: true; metadata?: TMetadata } | { valid: false }> {
+  const hash = await sha256Hex(ticket);
+  const key = `${options.prefix}${hash}`;
+  const stored = await storage.get<StoredTicket<TMetadata>>(key);
+  if (!stored) return { valid: false };
+
+  // Delete before validating so expired or malformed replay attempts also
+  // consume the only matching record.
+  await storage.delete(key);
+  const now = (options.now ?? Date.now)();
+  if (stored.expiresAt <= now) return { valid: false };
+  if (!(await timingSafeEqualStrings(stored.hash, hash))) {
+    return { valid: false };
+  }
+  return { valid: true, metadata: stored.metadata };
 }
 
 export async function consumeOneTimeTicket(
@@ -102,15 +140,29 @@ export async function consumeOneTimeTicket(
   ticket: string,
   options: OneTimeTicketOptions,
 ): Promise<boolean> {
-  const hash = await sha256Hex(ticket);
-  const key = `${options.prefix}${hash}`;
-  const stored = await storage.get<StoredTicket>(key);
-  if (!stored) return false;
+  const result = await consumeOneTimeTicketWithMetadata(
+    storage,
+    ticket,
+    options,
+  );
+  return result.valid;
+}
 
-  // Delete before validating so expired or malformed replay attempts also
-  // consume the only matching record.
-  await storage.delete(key);
-  const now = (options.now ?? Date.now)();
-  if (stored.expiresAt <= now) return false;
-  return timingSafeEqualStrings(stored.hash, hash);
+export async function revokeOneTimeTickets<
+  TMetadata extends Record<string, unknown> = Record<string, unknown>,
+>(
+  storage: OneTimeTicketStorage,
+  options: OneTimeTicketOptions,
+  predicate?: (metadata: TMetadata | undefined) => boolean,
+): Promise<number> {
+  const stored = await storage.list<StoredTicket<TMetadata>>({
+    prefix: options.prefix,
+  });
+  let revoked = 0;
+  for (const [key, value] of stored) {
+    if (!predicate || predicate(value.metadata)) {
+      if (await storage.delete(key)) revoked += 1;
+    }
+  }
+  return revoked;
 }

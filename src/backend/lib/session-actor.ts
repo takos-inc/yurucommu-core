@@ -58,6 +58,8 @@ export async function extractActorFromSession(
     created_at: m.createdAt,
   };
   c.set("actor", actor);
+  c.set("sessionKey", session.id);
+  c.set("sessionExpiresAt", session.expiresAt);
 }
 
 /**

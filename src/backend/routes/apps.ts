@@ -32,23 +32,20 @@ const HOSTED_APP_DOCUMENT_CSP = [
   "frame-ancestors 'none'",
 ].join("; ");
 
-const SANDBOXED_CONTENT_TYPES = new Set([
-  "text/html",
-  "application/xhtml+xml",
-  "image/svg+xml",
-]);
-
 function inferContentType(path: string): string {
   const ext = path.slice(path.lastIndexOf(".")).toLowerCase();
   return MIME_TYPES[ext] ?? "application/octet-stream";
 }
 
-function normalizeContentType(contentType: string): string {
-  return contentType.split(";")[0].trim().toLowerCase();
+function shouldSandboxHostedResponse(_contentType: string): boolean {
+  // Fail closed: sandbox EVERY response served under /hosted/* regardless of
+  // Content-Type (HTML, XHTML, SVG, XML, XSL, arbitrary/unknown types) so no
+  // user-deployed file can ever execute or be navigated in the main app origin.
+  return true;
 }
 
-function shouldSandboxHostedResponse(contentType: string): boolean {
-  return SANDBOXED_CONTENT_TYPES.has(normalizeContentType(contentType));
+function isValidHeaderValue(value: string): boolean {
+  return value.length > 0 && value.length <= 256 && !/[\r\n\0]/.test(value);
 }
 
 function applyHostedSecurityHeaders(
@@ -205,10 +202,24 @@ appsApiRoutes.post(
         );
       }
 
-      const contentType =
-        typeof file.contentType === "string" && file.contentType
-          ? file.contentType
-          : inferContentType(normalizedPath);
+      let contentType: string;
+      if (file.contentType !== undefined) {
+        if (
+          typeof file.contentType !== "string" ||
+          !isValidHeaderValue(file.contentType.trim())
+        ) {
+          return c.json(
+            {
+              error: "invalid_request",
+              error_description: `Invalid contentType for file: ${file.path}`,
+            },
+            400,
+          );
+        }
+        contentType = file.contentType.trim();
+      } else {
+        contentType = inferContentType(normalizedPath);
+      }
 
       const media = c.env.MEDIA;
       if (!media) {

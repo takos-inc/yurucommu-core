@@ -18,7 +18,10 @@ import {
   wrapRuntimeMessageBatch,
   type PortableWorkerBindings,
 } from "./runtime/lane.ts";
-import { withRequiredBackgroundPublicOrigin } from "./runtime/public-origin.ts";
+import {
+  configuredAppUrl,
+  withRequiredBackgroundPublicOrigin,
+} from "./runtime/public-origin.ts";
 import type { Env, EnvVars } from "./types.ts";
 
 /**
@@ -93,9 +96,20 @@ export default {
     bindings: WorkerBindings | Env,
     _ctx: ExecutionContext,
   ): Promise<void> {
-    const env = isMaterializedRuntimeEnv(bindings)
+    const baseEnv = isMaterializedRuntimeEnv(bindings)
       ? bindings
       : wrapRuntimeBindings(bindings);
+    // Match `queue()`: scheduled retention can resume abandoned account
+    // deletions that mint ActivityPub Delete IDs and classify local vs remote
+    // followers against `APP_URL`. On raw Worker deployments (or whenever KV is
+    // bound without APP_URL), require/populate the pinned public origin first;
+    // materialized wrapper calls with neither APP_URL nor KV still fail closed
+    // inside `resumeAbandonedAccountDeletions` if any deletion is pending.
+    const env =
+      !isMaterializedRuntimeEnv(bindings) ||
+      (!configuredAppUrl(baseEnv) && baseEnv.KV)
+        ? await withRequiredBackgroundPublicOrigin(baseEnv)
+        : baseEnv;
     await runYurucommuRetention(env);
   },
 };

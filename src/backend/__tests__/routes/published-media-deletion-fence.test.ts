@@ -540,15 +540,24 @@ test("deleting another actor's post cannot claim or remove the media uploader's 
     .set({ iconUrl: url })
     .where(eq(actors.apId, other.actor.apId))
     .execute();
-  const created = await app.fetch(
+  const rejected = await app.fetch(
     postRequest(other.rawSessionId, [mediaAttachment(uploaded.r2_key)]),
     state.env,
   );
-  expect(created.status).toBe(200);
-  const post = (await created.json()) as {
-    ap_id: string;
-    post: { ap_id: string };
-  };
+  expect(rejected.status).toBe(403);
+  const seededPostApId = `${APP_URL}/objects/foreign-seeded-${crypto.randomUUID()}`;
+  await state.db
+    .insert(objects)
+    .values({
+      apId: seededPostApId,
+      type: "Note",
+      attributedTo: other.actor.apId,
+      content: "seeded foreign reference",
+      attachmentsJson: JSON.stringify([mediaAttachment(uploaded.r2_key)]),
+      visibility: "public",
+      isLocal: 1,
+    })
+    .execute();
 
   expect(
     (
@@ -561,7 +570,7 @@ test("deleting another actor's post cannot claim or remove the media uploader's 
   expect(
     (
       await app.fetch(
-        deletePostRequest(other.rawSessionId, post.ap_id),
+        deletePostRequest(other.rawSessionId, seededPostApId),
         state.env,
       )
     ).status,

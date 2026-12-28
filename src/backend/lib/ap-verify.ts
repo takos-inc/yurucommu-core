@@ -24,6 +24,10 @@ import {
   getInstanceFetchSignerByDb,
 } from "./activitypub-actor-cache.ts";
 import { base64ToBytes, bufferToBase64 } from "./base64.ts";
+import {
+  canonicalizeActivityPubActorId,
+  isSqlCompatibleActivityPubActorId,
+} from "./activitypub-actor-identity.ts";
 
 const log = logger.child({ component: "activitypub.inbox" });
 
@@ -209,6 +213,14 @@ export async function fetchActorPublicKey(
   }
 
   const actorUrl = keyId.includes("#") ? keyId.split("#")[0] : keyId;
+  if (!isSqlCompatibleActivityPubActorId(actorUrl)) {
+    log.warn("Rejected non-canonical actor URL in keyId", {
+      event: "ap.signature.non_canonical_actor_url",
+      keyId,
+      actorUrl,
+    });
+    return null;
+  }
 
   const cached = await db.query.actorCache.findFirst({
     where: eq(actorCache.apId, actorUrl),
@@ -483,9 +495,16 @@ export async function verifyGetHttpSignature(
     if (!valid) {
       return { valid: false, error: "Signature verification failed" };
     }
+    const rawSigningActor = signingActorFromKeyId(parsed.keyId);
+    const canonicalSigningActor = rawSigningActor
+      ? canonicalizeActivityPubActorId(rawSigningActor)
+      : null;
+    if (!canonicalSigningActor) {
+      return { valid: false, error: "Invalid signing actor URL" };
+    }
     return {
       valid: true,
-      signingActor: signingActorFromKeyId(parsed.keyId),
+      signingActor: canonicalSigningActor,
     };
   } catch (e) {
     log.error("GET signature verification error", {
