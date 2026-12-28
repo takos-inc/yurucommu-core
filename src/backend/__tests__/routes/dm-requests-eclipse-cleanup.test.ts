@@ -1166,3 +1166,288 @@ test("peer archive retains the STORED legacy conversation id rather than a recom
       .mutual_followers,
   ).toEqual([]);
 });
+
+for (const route of ["/requests/reject", "/requests/reject-pending"]) {
+  test(`${route} preserves local sender's shared DM history and R2 media via per-actor dismissal`, async () => {
+    const { db, client } = await createTestDb();
+    try {
+      const alice = await insertLocalActor(db, "local-dm-alice");
+      const bob = await insertLocalActor(db, "local-dm-bob");
+      const { storage, deleted } = recordingStorage();
+
+      // Bob uploads a private image and sends a real local-to-local DM (isLocal=1) to Alice.
+      const r2Key = canonicalKey("bob-local-dm-photo");
+      const mediaUrl = `/media/${r2Key.slice("uploads/".length)}`;
+      await db.insert(mediaUploads).values({
+        id: "bob-local-dm-upload",
+        r2Key,
+        uploaderApId: bob,
+        contentType: "image/jpeg",
+        size: 456,
+      });
+
+      const bobApp = appWith(db, fakeActor(bob, "local-dm-bob"));
+      const sendRes = await bobApp.fetch(
+        new Request(`${APP_URL}/user/${encodeURIComponent(alice)}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            content: "hi alice with attachment",
+            attachments: [{ type: "Image", url: mediaUrl, r2_key: r2Key }],
+          }),
+        }),
+        envFor(db, storage),
+      );
+      expect(sendRes.status).toBe(201);
+      const sentBody = (await sendRes.json()) as {
+        message: { id: string };
+        conversation_id: string;
+      };
+      const sentObjectId = sentBody.message.id;
+
+      const aliceApp = appWith(db, fakeActor(alice, "local-dm-alice"));
+      // Before rejection, Alice sees 1 pending request and 1 unread DM.
+      const reqBefore = (await (
+        await aliceApp.fetch(
+          new Request(`${APP_URL}/requests`),
+          envFor(db, storage),
+        )
+      ).json()) as { requests: Array<{ sender: { ap_id: string } }> };
+      expect(reqBefore.requests.map((r) => r.sender.ap_id)).toEqual([bob]);
+
+      const rejectRes = await aliceApp.fetch(
+        new Request(`${APP_URL}${route}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sender_ap_id: bob }),
+        }),
+        envFor(db, storage),
+      );
+      expect(rejectRes.status).toBe(200);
+
+      // Bob's shared DM row, recipient row, media_uploads row, and R2 blob MUST remain intact.
+      expect(
+        await db.select().from(objects).where(eq(objects.apId, sentObjectId)),
+      ).toHaveLength(1);
+      expect(
+        await db
+          .select()
+          .from(objectRecipients)
+          .where(eq(objectRecipients.objectApId, sentObjectId)),
+      ).toHaveLength(1);
+      expect(
+        await db
+          .select()
+          .from(mediaUploads)
+          .where(eq(mediaUploads.r2Key, r2Key)),
+      ).toHaveLength(1);
+      expect(await db.select().from(mediaBlobDeletionJobs)).toHaveLength(0);
+      expect(deleted).toEqual([]);
+
+      // Bob can still read their own sent DM history with Alice.
+      const bobThread = (await (
+        await bobApp.fetch(
+          new Request(`${APP_URL}/user/${encodeURIComponent(alice)}/messages`),
+          envFor(db, storage),
+        )
+      ).json()) as { messages: Array<{ id: string; content: string }> };
+      expect(bobThread.messages.map((m) => m.id)).toEqual([sentObjectId]);
+
+      // Alice's view: dismissed from requests, contacts, request_count, unread count, and inbox.
+      const reqAfter = (await (
+        await aliceApp.fetch(
+          new Request(`${APP_URL}/requests`),
+          envFor(db, storage),
+        )
+      ).json()) as { requests: unknown[] };
+      expect(reqAfter.requests).toEqual([]);
+
+      const contactsAfter = (await (
+        await aliceApp.fetch(
+          new Request(`${APP_URL}/contacts`),
+          envFor(db, storage),
+        )
+      ).json()) as { mutual_followers: unknown[]; request_count: number };
+      expect(contactsAfter.mutual_followers).toEqual([]);
+      expect(contactsAfter.request_count).toBe(0);
+
+      const unreadAfter = (await (
+        await aliceApp.fetch(
+          new Request(`${APP_URL}/unread/count`),
+          envFor(db, storage),
+        )
+      ).json()) as { dm: number; total: number };
+      expect(unreadAfter.dm).toBe(0);
+
+      expect(
+        await db
+          .select()
+          .from(inboxTable)
+          .where(eq(inboxTable.actorApId, alice)),
+      ).toHaveLength(0);
+
+      // Re-rejecting an already-dismissed request fails cleanly with 409.
+      const secondReject = await aliceApp.fetch(
+        new Request(`${APP_URL}${route}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sender_ap_id: bob }),
+        }),
+        envFor(db, storage),
+      );
+      expect(secondReject.status).toBe(409);
+    } finally {
+      client.close();
+    }
+  });
+
+  test(`${route} refuses accepted local-to-local conversation and never wipes sender history or media`, async () => {
+    const { db, client } = await createTestDb();
+    try {
+      const alice = await insertLocalActor(db, "acc-local-alice");
+      const bob = await insertLocalActor(db, "acc-local-bob");
+      const { storage, deleted } = recordingStorage();
+
+      const r2Key = canonicalKey("bob-accepted-dm-photo");
+      const mediaUrl = `/media/${r2Key.slice("uploads/".length)}`;
+      await db.insert(mediaUploads).values({
+        id: "bob-accepted-dm-upload",
+        r2Key,
+        uploaderApId: bob,
+        contentType: "image/jpeg",
+        size: 789,
+      });
+
+      const bobApp = appWith(db, fakeActor(bob, "acc-local-bob"));
+      const aliceApp = appWith(db, fakeActor(alice, "acc-local-alice"));
+
+      const sent = await bobApp.fetch(
+        new Request(`${APP_URL}/user/${encodeURIComponent(alice)}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            content: "important local dm",
+            attachments: [{ type: "Image", url: mediaUrl, r2_key: r2Key }],
+          }),
+        }),
+        envFor(db, storage),
+      );
+      expect(sent.status).toBe(201);
+
+      // Alice replies, accepting the conversation.
+      const reply = await aliceApp.fetch(
+        new Request(`${APP_URL}/user/${encodeURIComponent(bob)}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ content: "got it, thanks!" }),
+        }),
+        envFor(db, storage),
+      );
+      expect(reply.status).toBe(201);
+
+      const before = await rejectSnapshot(db);
+      const rejectRes = await aliceApp.fetch(
+        new Request(`${APP_URL}${route}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sender_ap_id: bob, block: true }),
+        }),
+        envFor(db, storage),
+      );
+      expect(rejectRes.status).toBe(409);
+      expect(await rejectSnapshot(db)).toEqual(before);
+      expect(deleted).toEqual([]);
+      expect(await db.select().from(dmPeerArchivedConversations)).toHaveLength(
+        0,
+      );
+    } finally {
+      client.close();
+    }
+  });
+}
+
+test("POST /requests/reject rejects self and peers with no pending incoming DM without blocking", async () => {
+  const { db, client } = await createTestDb();
+  try {
+    const alice = await insertLocalActor(db, "empty-req-alice");
+    const stranger = await insertLocalActor(db, "empty-req-stranger");
+    const aliceApp = appWith(db, fakeActor(alice, "empty-req-alice"));
+
+    const selfRes = await aliceApp.fetch(
+      new Request(`${APP_URL}/requests/reject`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sender_ap_id: alice }),
+      }),
+      envFor(db),
+    );
+    expect(selfRes.status).toBe(400);
+
+    const noRequestRes = await aliceApp.fetch(
+      new Request(`${APP_URL}/requests/reject`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sender_ap_id: stranger, block: true }),
+      }),
+      envFor(db),
+    );
+    expect(noRequestRes.status).toBe(409);
+    expect(await db.select().from(blocks)).toHaveLength(0);
+    expect(await db.select().from(dmPeerArchivedConversations)).toHaveLength(0);
+  } finally {
+    client.close();
+  }
+});
+
+test("POST /requests/reject preserves multi-recipient remote DM for other recipients", async () => {
+  const { db, client } = await createTestDb();
+  try {
+    const alice = await insertLocalActor(db, "multi-alice");
+    const carol = await insertLocalActor(db, "multi-carol");
+    const remote = "https://remote.example/users/sender";
+    const conv = "conv-multi-remote";
+    const objApId = await insertDm(
+      db,
+      remote,
+      alice,
+      conv,
+      "shared-remote",
+      "2026-06-20T10:00:00.000Z",
+    );
+    await db.insert(objectRecipients).values({
+      objectApId: objApId,
+      recipientApId: carol,
+      type: "to",
+    });
+    await surfaceInbound(db, objApId, remote, alice);
+    const carolInboxAct = `${objApId}#create`;
+    await db.insert(inboxTable).values({
+      activityApId: carolInboxAct,
+      actorApId: carol,
+    });
+
+    const aliceApp = appWith(db, fakeActor(alice, "multi-alice"));
+    const rejectRes = await aliceApp.fetch(
+      new Request(`${APP_URL}/requests/reject`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sender_ap_id: remote }),
+      }),
+      envFor(db),
+    );
+    expect(rejectRes.status).toBe(200);
+
+    // Shared object and Carol's inbox survive untouched; Alice's inbox is cleared and archived.
+    expect(
+      await db.select().from(objects).where(eq(objects.apId, objApId)),
+    ).toHaveLength(1);
+    expect(
+      await db.select().from(inboxTable).where(eq(inboxTable.actorApId, carol)),
+    ).toHaveLength(1);
+    expect(
+      await db.select().from(inboxTable).where(eq(inboxTable.actorApId, alice)),
+    ).toHaveLength(0);
+  } finally {
+    client.close();
+  }
+});

@@ -29,8 +29,10 @@ export async function handleGetTimeline(
   const before = input.before ? String(input.before) : null;
 
   const whereConditions = [
+    eq(objects.type, "Note"),
     eq(objects.visibility, "public"),
     NO_AUDIENCE_PREDICATE,
+    isNull(objects.communityApId),
     isNull(objects.deletedAt),
     excludeModeratedActors(actor?.ap_id ?? ""),
   ];

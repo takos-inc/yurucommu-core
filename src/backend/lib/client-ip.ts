@@ -1,20 +1,60 @@
 import type { Context } from "hono";
 import type { Env, Variables } from "../types.ts";
 
+const MAX_IP_LENGTH = 45;
+const MAX_TRUSTED_PROXY_HOPS = 10;
 const IPV4_PATTERN = /^(\d{1,3}\.){3}\d{1,3}$/;
-const IPV6_PATTERN = /^[0-9a-fA-F:]+$/;
+const IPV6_HEX_GROUP = /^[0-9a-fA-F]{1,4}$/;
+
+function isValidIPv4(ip: string): boolean {
+  if (ip.length > 15 || !IPV4_PATTERN.test(ip)) return false;
+  return ip
+    .split(".")
+    .map(Number)
+    .every((part) => part >= 0 && part <= 255);
+}
+
+function isValidIPv6(ip: string): boolean {
+  if (ip.length < 2 || ip.length > MAX_IP_LENGTH || !ip.includes(":")) {
+    return false;
+  }
+  const doubleColonParts = ip.split("::");
+  if (doubleColonParts.length > 2) return false;
+
+  const parseGroups = (segment: string, allowTrailingIpv4: boolean): number => {
+    if (segment === "") return 0;
+    const parts = segment.split(":");
+    let count = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      if (allowTrailingIpv4 && i === parts.length - 1 && part.includes(".")) {
+        if (!isValidIPv4(part)) return -1;
+        count += 2;
+      } else if (IPV6_HEX_GROUP.test(part)) {
+        count += 1;
+      } else {
+        return -1;
+      }
+    }
+    return count;
+  };
+
+  if (doubleColonParts.length === 2) {
+    const left = parseGroups(doubleColonParts[0]!, false);
+    const right = parseGroups(doubleColonParts[1]!, true);
+    if (left < 0 || right < 0) return false;
+    return left + right <= 7;
+  }
+
+  return parseGroups(ip, true) === 8;
+}
 
 /**
- * Validate IP address format (basic check).
+ * Validate IP address format with length cap (IPv4, IPv6, IPv4-mapped IPv6).
  */
 function isValidIP(ip: string): boolean {
-  if (IPV4_PATTERN.test(ip)) {
-    return ip
-      .split(".")
-      .map(Number)
-      .every((part) => part >= 0 && part <= 255);
-  }
-  return IPV6_PATTERN.test(ip) && ip.includes(":");
+  if (!ip || ip.length > MAX_IP_LENGTH) return false;
+  return isValidIPv4(ip) || isValidIPv6(ip);
 }
 
 // How much an operator-declared reverse proxy is trusted for forwarding headers:
@@ -22,26 +62,65 @@ function isValidIP(ip: string): boolean {
 //  - "cf":      a Cloudflare front (edge OR cloudflared tunnel where request.cf
 //               is absent at the origin) — CF-Connecting-IP is authoritative.
 //  - "generic": a generic reverse proxy (nginx / Caddy / Traefik) that stamps
-//               X-Forwarded-For / X-Real-IP but neither sets nor strips the
-//               Cloudflare-specific header — trust XFF/X-Real-IP, NEVER a
-//               client-supplied CF-Connecting-IP.
+//               X-Real-IP / X-Forwarded-For but neither sets nor strips the
+//               Cloudflare-specific header — trust X-Real-IP / rightmost XFF
+//               hop, NEVER a client-supplied CF-Connecting-IP. Supports an
+//               optional `:N` trusted-proxy hop count (e.g. `generic:2`,
+//               defaulting to 1).
 //  - "legacy":  the historical `TAKOS_TRUST_PROXY=true` / `1` opt-in. Treated
-//               like "generic" for spoof-safe precedence (XFF/X-Real-IP win over
-//               a forged CF header), but keeps a CF-Connecting-IP FALLBACK when
-//               no XFF/X-Real-IP is present so an existing cloudflared/CF origin
-//               configured with `true` is not regressed.
-type ProxyTrust = "none" | "cf" | "generic" | "legacy";
+//               like "generic" (1 hop) for spoof-safe precedence (X-Real-IP and
+//               rightmost XFF win over a forged CF header), while keeping a
+//               CF-Connecting-IP FALLBACK when neither X-Real-IP nor XFF is
+//               present so an existing cloudflared/CF origin configured with
+//               `true` is not regressed.
+type ProxyTrustMode = "none" | "cf" | "generic" | "legacy";
+type ProxyTrust = { mode: ProxyTrustMode; hops: number };
+
+function parseTrustedHops(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const parsed = Number.parseInt(raw, 10);
+  if (parsed < 1 || parsed > MAX_TRUSTED_PROXY_HOPS) return null;
+  return parsed;
+}
 
 function proxyTrust(
   c: Context<{ Bindings: Env; Variables: Variables }>,
 ): ProxyTrust {
   const flag = c.env.TAKOS_TRUST_PROXY;
-  if (typeof flag !== "string") return "none";
+  if (typeof flag !== "string") return { mode: "none", hops: 0 };
   const v = flag.trim().toLowerCase();
-  if (v === "cf" || v === "cloudflare") return "cf";
-  if (v === "generic" || v === "xff") return "generic";
-  if (v === "true" || v === "1") return "legacy";
-  return "none";
+  if (v === "cf" || v === "cloudflare") return { mode: "cf", hops: 1 };
+  if (v === "generic" || v === "xff") return { mode: "generic", hops: 1 };
+  if (v.startsWith("generic:") || v.startsWith("xff:")) {
+    const hops = parseTrustedHops(v.slice(v.indexOf(":") + 1));
+    if (hops !== null) return { mode: "generic", hops };
+    return { mode: "none", hops: 0 };
+  }
+  if (v === "true" || v === "1") return { mode: "legacy", hops: 1 };
+  return { mode: "none", hops: 0 };
+}
+
+/**
+ * Extract the rightmost untrusted client hop from X-Forwarded-For.
+ *
+ * Standard appending reverse proxies (nginx `$proxy_add_x_forwarded_for`,
+ * Cloudflare, AWS ALB, HAProxy, Envoy) preserve any client-supplied leftmost
+ * entries and append the authenticated peer IP on the right. Reading from the
+ * right by the configured trusted proxy hop count prevents a caller from
+ * forging leftmost entries to bypass login lockout or per-IP rate limits.
+ * Invalid or missing hop entries fail closed (return null) instead of falling
+ * back left into untrusted client-supplied values.
+ */
+function parseXForwardedFor(
+  header: string | undefined,
+  trustedHops: number,
+): string | null {
+  if (!header || trustedHops < 1) return null;
+  const hops = header.split(",").map((part) => part.trim());
+  const targetIndex = hops.length - trustedHops;
+  if (targetIndex < 0) return null;
+  const candidate = hops[targetIndex];
+  return candidate && isValidIP(candidate) ? candidate : null;
 }
 
 /**
@@ -105,22 +184,29 @@ export function getClientIP(
   // edge (unspoofable `request.cf`) OR the operator declares a Cloudflare front
   // (`TAKOS_TRUST_PROXY=cf`, e.g. a cloudflared tunnel where request.cf is
   // absent at the origin). The canonical CF deployment works with no config.
-  if (isCloudflareEdge(c) || trust === "cf") {
-    const cfConnectingIp = c.req.header("CF-Connecting-IP");
+  if (isCloudflareEdge(c) || trust.mode === "cf") {
+    const cfConnectingIp = c.req.header("CF-Connecting-IP")?.trim();
     if (cfConnectingIp && isValidIP(cfConnectingIp)) {
       return cfConnectingIp;
     }
   }
 
-  // X-Forwarded-For (leftmost) / X-Real-IP: the value a trusted reverse proxy
-  // stamps. Honoured under any explicit proxy opt-in and PREFERRED over a
-  // client-supplied CF-Connecting-IP (which a generic proxy never controls).
-  if (trust === "generic" || trust === "legacy" || trust === "cf") {
-    const xff = c.req.header("X-Forwarded-For")?.split(",")[0]?.trim();
-    if (xff && isValidIP(xff)) return xff;
-
-    const xRealIp = c.req.header("X-Real-IP");
+  // Single-value proxy-overwritten X-Real-IP is evaluated AHEAD of
+  // X-Forwarded-For so appending proxies (e.g. nginx with
+  // `proxy_set_header X-Real-IP $remote_addr`) are honoured directly, and
+  // X-Forwarded-For reads the rightmost untrusted hop rather than the
+  // client-spoofable leftmost entry. Both are preferred over a client-supplied
+  // CF-Connecting-IP (which a generic proxy never controls).
+  if (
+    trust.mode === "generic" ||
+    trust.mode === "legacy" ||
+    trust.mode === "cf"
+  ) {
+    const xRealIp = c.req.header("X-Real-IP")?.trim();
     if (xRealIp && isValidIP(xRealIp)) return xRealIp;
+
+    const xff = parseXForwardedFor(c.req.header("X-Forwarded-For"), trust.hops);
+    if (xff) return xff;
   }
 
   // Back-compat: the historical `TAKOS_TRUST_PROXY=true` opt-in honoured
@@ -129,8 +215,8 @@ export function getClientIP(
   // last-resort fallback ONLY for the ambiguous legacy flag so an existing
   // `true`-configured CF/cloudflared origin that sends only the CF header is not
   // regressed. Explicit `generic` never honours a client-settable CF header.
-  if (trust === "legacy") {
-    const cfConnectingIp = c.req.header("CF-Connecting-IP");
+  if (trust.mode === "legacy") {
+    const cfConnectingIp = c.req.header("CF-Connecting-IP")?.trim();
     if (cfConnectingIp && isValidIP(cfConnectingIp)) {
       return cfConnectingIp;
     }

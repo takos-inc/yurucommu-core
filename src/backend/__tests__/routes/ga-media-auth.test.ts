@@ -864,3 +864,106 @@ test("a public community's icon uploaded BY a member is still served to anyone",
   // Legit public community icon (uploader controls the community) → world-readable.
   expect((await getMedia(db, env, null)).status).toEqual(200);
 });
+
+test("PRIVATE-community chat media (communityApId=NULL, audienceJson=[community]) is served private, no-store", async () => {
+  // Regression: POST /api/communities/:identifier/messages stores chat messages
+  // with visibility="unlisted", audienceJson=[community.apId], and
+  // communityApId=NULL. checkMediaAuthorization previously checked only
+  // !obj.communityApId, returning ALLOW_PUBLIC (Cache-Control: public, max-age=31536000)
+  // when a non-uploader member fetched private-community chat media.
+  const db = await freshDb();
+  const env = envFor(db);
+  const uploader = await insertLocalActor(db, "alice");
+  const member = await insertLocalActor(db, "bob");
+  const outsider = await insertLocalActor(db, "mallory");
+  await seedUpload(db, env, uploader);
+
+  const communityApId = `${APP_URL}/ap/groups/secretchat`;
+  await db.insert(communities).values({
+    apId: communityApId,
+    preferredUsername: "secretchat",
+    name: "Secret Chat",
+    inbox: `${communityApId}/inbox`,
+    outbox: `${communityApId}/outbox`,
+    followersUrl: `${communityApId}/followers`,
+    visibility: "private",
+    publicKeyPem: "pub",
+    privateKeyPem: "priv",
+    createdBy: uploader,
+  });
+  await db.insert(communityMembers).values([
+    { communityApId, actorApId: uploader },
+    { communityApId, actorApId: member },
+  ]);
+
+  await db.insert(objects).values({
+    apId: `${APP_URL}/ap/objects/private-chat-msg`,
+    type: "Note",
+    attributedTo: uploader,
+    content: "private chat image",
+    attachmentsJson: JSON.stringify([
+      { type: "Image", url: MEDIA_URL, r2_key: R2_KEY },
+    ]),
+    visibility: "unlisted",
+    toJson: JSON.stringify([communityApId]),
+    ccJson: "[]",
+    audienceJson: JSON.stringify([communityApId]),
+    communityApId: null,
+    isLocal: 1,
+  });
+
+  // Outsiders and anonymous callers are denied without caching.
+  const anonRes = await getMedia(db, env, null);
+  expect(anonRes.status).toBe(403);
+  expect(anonRes.headers.get("Cache-Control")).toBe("no-store");
+  const outsiderRes = await getMedia(db, env, fakeActor(outsider, "mallory"));
+  expect(outsiderRes.status).toBe(403);
+  expect(outsiderRes.headers.get("Cache-Control")).toBe("no-store");
+
+  // Non-uploader private-community member is authorized, and response MUST be
+  // private, no-store (never public-cacheable).
+  const memberRes = await getMedia(db, env, fakeActor(member, "bob"));
+  expect(memberRes.status).toBe(200);
+  expectPrivateNoStore(memberRes);
+
+  // Author also receives private, no-store.
+  const uploaderRes = await getMedia(db, env, fakeActor(uploader, "alice"));
+  expect(uploaderRes.status).toBe(200);
+  expectPrivateNoStore(uploaderRes);
+});
+
+test("malformed or non-empty audienceJson fails closed to private, no-store in media authorization", async () => {
+  for (const badAudience of [
+    "{not-json",
+    "",
+    "null",
+    "{}",
+    JSON.stringify([{ id: `${APP_URL}/ap/groups/weird` }]),
+  ]) {
+    const db = await freshDb();
+    const env = envFor(db);
+    const author = await insertLocalActor(db, "alice");
+    const viewer = await insertLocalActor(db, "bob");
+    await seedUpload(db, env, author);
+
+    await db.insert(objects).values({
+      apId: `${APP_URL}/ap/objects/malformed-audience`,
+      type: "Note",
+      attributedTo: author,
+      content: "edge audience",
+      attachmentsJson: JSON.stringify([
+        { type: "Image", url: MEDIA_URL, r2_key: R2_KEY },
+      ]),
+      visibility: "public",
+      toJson: "[]",
+      ccJson: "[]",
+      audienceJson: badAudience,
+      communityApId: null,
+      isLocal: 1,
+    });
+
+    const viewerRes = await getMedia(db, env, fakeActor(viewer, "bob"));
+    expect(viewerRes.status).toBe(200);
+    expectPrivateNoStore(viewerRes);
+  }
+});

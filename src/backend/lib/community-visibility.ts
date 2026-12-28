@@ -106,7 +106,7 @@ export function isAddressedToCommunity(obj: CommunityGateObject): boolean {
  * Extract the community AP IDs an object is addressed to. Prefers the explicit
  * `communityApId` column when present, otherwise reads them out of `audienceJson`.
  */
-function communityApIdsFor(obj: CommunityGateObject): string[] {
+export function communityApIdsFor(obj: CommunityGateObject): string[] {
   const ids = new Set<string>();
   if (obj.communityApId) ids.add(obj.communityApId);
   const audience = safeJsonParse<unknown[]>(obj.audienceJson ?? "[]", []);
