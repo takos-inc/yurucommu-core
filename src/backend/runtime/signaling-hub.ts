@@ -29,9 +29,14 @@ export interface ISignalingHub {
     ticket: string,
   ): Promise<Response>;
   /** Mint a one-time short-lived WS ticket inside the user's call DO. */
-  mintTicket(actorApId: string): Promise<string | null>;
+  mintTicket(
+    actorApId: string,
+    session: { sessionKey: string; sessionExpiresAt: string },
+  ): Promise<string | null>;
   /** Push an inbound cross-instance signal to `actorApId`'s live sockets. */
   deliver(actorApId: string, envelope: RtcSignalEnvelopeV1): Promise<void>;
+  revokeSession(actorApId: string, sessionKey: string): Promise<void>;
+  revokeActor(actorApId: string): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -62,12 +67,19 @@ class CloudflareSignalingHub implements ISignalingHub {
     ) as unknown as Promise<Response>;
   }
 
-  async mintTicket(actorApId: string): Promise<string | null> {
+  async mintTicket(
+    actorApId: string,
+    session: { sessionKey: string; sessionExpiresAt: string },
+  ): Promise<string | null> {
     const response = await this.stub(actorApId).fetch(
       "https://call-do/_ticket",
       {
         method: "POST",
-        headers: { "X-Call-Actor": actorApId },
+        headers: {
+          "X-Call-Actor": actorApId,
+          "X-Call-Session-Key": session.sessionKey,
+          "X-Call-Session-Expires-At": session.sessionExpiresAt,
+        },
       },
     );
     if (!response.ok) return null;
@@ -84,6 +96,30 @@ class CloudflareSignalingHub implements ISignalingHub {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(envelope),
     });
+  }
+
+  async revokeSession(actorApId: string, sessionKey: string): Promise<void> {
+    const response = await this.stub(actorApId).fetch(
+      "https://call-do/_revoke",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionKey }),
+      },
+    );
+    if (!response.ok) throw new Error("call session revocation failed");
+  }
+
+  async revokeActor(actorApId: string): Promise<void> {
+    const response = await this.stub(actorApId).fetch(
+      "https://call-do/_revoke",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ all: true }),
+      },
+    );
+    if (!response.ok) throw new Error("call actor revocation failed");
   }
 }
 
@@ -184,6 +220,17 @@ class LocalSignalingHub implements ISignalingHub {
     return null;
   }
 
+  async revokeSession(_actorApId: string, _sessionKey: string): Promise<void> {
+    // The local transport is not wired to authenticated browser sockets. It
+    // cannot identify one session, so never disconnect another session here.
+    throw new Error("local call signaling has no session binding");
+  }
+
+  async revokeActor(actorApId: string): Promise<void> {
+    for (const socket of this.users.get(actorApId)?.sockets ?? [])
+      socket.close(4001, "account_revoked");
+  }
+
   async deliver(
     actorApId: string,
     envelope: RtcSignalEnvelopeV1,
@@ -212,3 +259,28 @@ export function isSignalingAvailable(env: Env): boolean {
 }
 
 export { log as signalingLog };
+
+export async function revokeCallSessionBestEffort(
+  env: Env,
+  actorApId: string,
+  sessionKey: string,
+): Promise<void> {
+  if (!isSignalingAvailable(env)) return;
+  try {
+    await getSignalingHub(env).revokeSession(actorApId, sessionKey);
+  } catch {
+    log.warn("call session revocation failed");
+  }
+}
+
+export async function revokeCallActorBestEffort(
+  env: Env,
+  actorApId: string,
+): Promise<void> {
+  if (!isSignalingAvailable(env)) return;
+  try {
+    await getSignalingHub(env).revokeActor(actorApId);
+  } catch {
+    log.warn("call actor revocation failed");
+  }
+}

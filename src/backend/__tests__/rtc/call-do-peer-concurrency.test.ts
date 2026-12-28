@@ -87,6 +87,9 @@ test("native DO concurrent peer candidates do not hold admission across signed t
       },
     };
     const object = new CallSignalingDurableObject(state, {} as never);
+    (
+      object as unknown as { authorizeSocket: () => Promise<boolean> }
+    ).authorizeSocket = async () => true;
     // Inject only the application media/signing/history port. Both shapes are
     // retained here so the regression executes against the faulty shared-queue
     // adapter as well as the restored native cached-hub implementation.

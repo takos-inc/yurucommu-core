@@ -17,6 +17,7 @@ import {
 } from "../lib/errors.ts";
 import { logger } from "../lib/logger.ts";
 import { revokeRealtimeSessionBestEffort } from "../runtime/realtime-hub.ts";
+import { revokeCallSessionBestEffort } from "../runtime/signaling-hub.ts";
 import type { Env } from "../types.ts";
 import type { HonoContext, OAuthTokens } from "./auth-helpers.ts";
 
@@ -144,6 +145,11 @@ export async function rotateSession(
     deleteCookie(c, "session");
     if (revokedSessionKey && revokedActorApId) {
       await revokeRealtimeSessionBestEffort(
+        c.env,
+        revokedActorApId,
+        revokedSessionKey,
+      );
+      await revokeCallSessionBestEffort(
         c.env,
         revokedActorApId,
         revokedSessionKey,

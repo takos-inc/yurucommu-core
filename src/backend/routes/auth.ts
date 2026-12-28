@@ -51,6 +51,7 @@ import { logger } from "../lib/logger.ts";
 import { rawSessionCredential } from "../lib/session-actor.ts";
 import { deleteSessionWebPushers } from "../lib/notification-pushers.ts";
 import { revokeRealtimeSessionBestEffort } from "../runtime/realtime-hub.ts";
+import { revokeCallSessionBestEffort } from "../runtime/signaling-hub.ts";
 
 const log = logger.child({ component: "auth" });
 
@@ -688,6 +689,7 @@ auth.post("/logout", async (c) => {
     deleteCookie(c, "session");
     if (actorApId && sessionKey) {
       await revokeRealtimeSessionBestEffort(c.env, actorApId, sessionKey);
+      await revokeCallSessionBestEffort(c.env, actorApId, sessionKey);
     }
   }
   return c.json({ success: true });

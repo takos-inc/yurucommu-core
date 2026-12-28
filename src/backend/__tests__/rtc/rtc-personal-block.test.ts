@@ -113,6 +113,20 @@ test("normal signed RTC offer reaches only the selected local namespace port", a
   }
 });
 
+test("signed RTC offers never reach a deleted local recipient", async () => {
+  const f = await fixture();
+  try {
+    await f.db
+      .update(actors)
+      .set({ deletedAt: new Date().toISOString() })
+      .where(eq(actors.apId, BOB));
+    expect((await f.signal()).response.status).toBe(404);
+    expect(f.delivered).toHaveLength(0);
+  } finally {
+    f.client.close();
+  }
+});
+
 for (const blockedId of [
   ALICE,
   "https://REMOTE.example:443/users/alice/#profile",

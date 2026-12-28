@@ -88,9 +88,10 @@ rtc.post("/ap/rtc/signal", async (c) => {
   // The recipient must be a local actor served by this instance.
   const local = await db.query.actors.findFirst({
     where: eq(actors.apId, canonicalEnvelope.to),
-    columns: { apId: true },
+    columns: { apId: true, deletedAt: true },
   });
-  if (!local) return c.json({ error: "unknown_recipient" }, 404);
+  if (!local || local.deletedAt !== null)
+    return c.json({ error: "unknown_recipient" }, 404);
 
   // Never ring for a sender the local owner has blocked; drop silently.
   if (
@@ -106,11 +107,17 @@ rtc.post("/ap/rtc/signal", async (c) => {
 // --- Browser WebSocket ticket + upgrade ------------------------------------
 rtc.post("/api/rtc/ticket", async (c) => {
   const actor = c.get("actor");
-  if (!actor) return c.json({ error: "unauthorized" }, 401);
+  const sessionKey = c.get("sessionKey");
+  const sessionExpiresAt = c.get("sessionExpiresAt");
+  if (!actor || !sessionKey || !sessionExpiresAt)
+    return c.json({ error: "unauthorized" }, 401);
   if (!isSignalingAvailable(c.env)) {
     return c.json({ error: "signaling_unavailable" }, 503);
   }
-  const ticket = await getSignalingHub(c.env).mintTicket(actor.ap_id);
+  const ticket = await getSignalingHub(c.env).mintTicket(actor.ap_id, {
+    sessionKey,
+    sessionExpiresAt,
+  });
   if (!ticket) return c.json({ error: "ticket_mint_failed" }, 500);
   return c.json({ ticket, actor_ap_id: actor.ap_id });
 });

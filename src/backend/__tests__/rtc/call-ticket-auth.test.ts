@@ -57,6 +57,9 @@ function makeCallDo() {
     >[0],
     {} as ConstructorParameters<typeof CallSignalingDurableObject>[1],
   );
+  (
+    callDo as unknown as { isSessionCurrent: () => Promise<boolean> }
+  ).isSessionCurrent = async () => true;
   return { callDo, state };
 }
 
@@ -89,6 +92,10 @@ function makeRoutes() {
   app.use("*", async (c, next) => {
     c.set("db", {} as never);
     c.set("actor", c.req.header("x-test-auth") ? actor : null);
+    if (c.req.header("x-test-auth")) {
+      c.set("sessionKey", "session:owner");
+      c.set("sessionExpiresAt", new Date(Date.now() + 60_000).toISOString());
+    }
     await next();
   });
   app.route("/", rtcRoutes);
@@ -176,7 +183,13 @@ test("Call DO serializes only ticket consumption when upgrades race", async () =
   const minted = await callDo.fetch(
     new Request("https://call-do/_ticket", {
       method: "POST",
-      headers: { "X-Call-Actor": actor },
+      headers: {
+        "X-Call-Actor": actor,
+        "X-Call-Session-Key": "session:owner",
+        "X-Call-Session-Expires-At": new Date(
+          Date.now() + 60_000,
+        ).toISOString(),
+      },
     }),
   );
   const { ticket } = (await minted.json()) as { ticket: string };

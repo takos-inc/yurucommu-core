@@ -13,7 +13,8 @@
  * does not depend on a specific `@cloudflare/workers-types` version.
  */
 
-import { getDb } from "../../db/index.ts";
+import { eq } from "drizzle-orm";
+import { getDb, sessions } from "../../db/index.ts";
 import type { EnvVars } from "../types.ts";
 import type { CallRecord } from "../lib/rtc/call-record.ts";
 import { CallHub } from "./call-hub-core.ts";
@@ -30,12 +31,18 @@ import {
   listStoredCallRecords,
   writeCallRecordSnapshot,
 } from "./calls/call-record-storage.ts";
-import { consumeOneTimeTicket, mintOneTimeTicket } from "./one-time-ticket.ts";
+import {
+  consumeOneTimeTicketWithMetadata,
+  mintOneTimeTicket,
+  revokeOneTimeTickets,
+} from "./one-time-ticket.ts";
 
 // --- Minimal Cloudflare DO + Hibernatable WebSocket surface ----------------
 interface DoWebSocket {
   send(data: string): void;
   close(code?: number, reason?: string): void;
+  serializeAttachment?(value: unknown): void;
+  deserializeAttachment?(): unknown;
 }
 interface DoStorage {
   get<T = unknown>(key: string): Promise<T | undefined>;
@@ -63,6 +70,25 @@ const ALARM_INTERVAL_MS = 15_000;
 const ACTOR_KEY = "actor";
 const TICKET_PREFIX = "ticket:";
 
+interface CallSocketSession extends Record<string, unknown> {
+  sessionKey: string;
+  expiresAtMs: number;
+}
+
+function parseSession(value: unknown): CallSocketSession | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.sessionKey !== "string" ||
+    record.sessionKey.length === 0 ||
+    record.sessionKey.length > 256 ||
+    typeof record.expiresAtMs !== "number" ||
+    !Number.isFinite(record.expiresAtMs)
+  )
+    return null;
+  return { sessionKey: record.sessionKey, expiresAtMs: record.expiresAtMs };
+}
+
 export class CallSignalingDurableObject {
   private hub: CallHub | null = null;
   private actorApId: string | null = null;
@@ -76,6 +102,12 @@ export class CallSignalingDurableObject {
   private nextWrite = 0;
   private readonly activeEvents = new Set<{ firstWrite: number }>();
   private refreshHub = false;
+  private readonly socketSessions = new WeakMap<
+    DoWebSocket,
+    CallSocketSession
+  >();
+  private readonly deliveries = new Set<Promise<void>>();
+  private readonly deliveryTails = new WeakMap<DoWebSocket, Promise<void>>();
 
   constructor(
     private readonly state: DoState,
@@ -98,6 +130,9 @@ export class CallSignalingDurableObject {
       if (url.pathname === "/_ticket") {
         return await this.withIdentity(() => this.handleMintTicket(request));
       }
+      if (url.pathname === "/_revoke") {
+        return await this.withIdentity(() => this.handleRevoke(request));
+      }
       return new Response("not found", { status: 404 });
     } finally {
       await this.finishEvent(event);
@@ -113,12 +148,14 @@ export class CallSignalingDurableObject {
       return new Response("unauthorized", { status: 401 });
     }
     const ticket = request.headers.get("X-Call-Ticket") ?? "";
-    if (
-      !ticket ||
-      !(await consumeOneTimeTicket(this.state.storage, ticket, {
-        prefix: TICKET_PREFIX,
-      }))
-    ) {
+    if (!ticket) return new Response("invalid ticket", { status: 401 });
+    const consumed = await consumeOneTimeTicketWithMetadata<CallSocketSession>(
+      this.state.storage,
+      ticket,
+      { prefix: TICKET_PREFIX },
+    );
+    const session = consumed.valid ? parseSession(consumed.metadata) : null;
+    if (!session) {
       return new Response("invalid ticket", { status: 401 });
     }
 
@@ -126,10 +163,14 @@ export class CallSignalingDurableObject {
     if (!actor) return new Response("missing actor", { status: 400 });
     if (!(await this.setActor(actor)))
       return new Response("wrong actor", { status: 409 });
+    if (!(await this.isSessionCurrent(actor, session)))
+      return new Response("session revoked", { status: 401 });
 
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
+    this.socketSessions.set(server, session);
+    server.serializeAttachment?.(session);
     this.state.acceptWebSocket(server);
     await this.scheduleAlarm();
     return new Response(null, {
@@ -147,10 +188,55 @@ export class CallSignalingDurableObject {
     if (!actor) return new Response("missing actor", { status: 400 });
     if (!(await this.setActor(actor)))
       return new Response("wrong actor", { status: 409 });
+    const session = parseSession({
+      sessionKey: request.headers.get("X-Call-Session-Key"),
+      expiresAtMs: Date.parse(
+        request.headers.get("X-Call-Session-Expires-At") ?? "",
+      ),
+    });
+    if (!session || !(await this.isSessionCurrent(actor, session)))
+      return new Response("session revoked", { status: 401 });
     const ticket = await mintOneTimeTicket(this.state.storage, {
       prefix: TICKET_PREFIX,
+      ttlMs: Math.min(60_000, Math.max(1, session.expiresAtMs - Date.now())),
+      metadata: session,
     });
     return Response.json({ ticket });
+  }
+
+  private async handleRevoke(request: Request): Promise<Response> {
+    if (request.method !== "POST")
+      return new Response("method not allowed", { status: 405 });
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return new Response("bad revoke", { status: 400 });
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body))
+      return new Response("bad revoke", { status: 400 });
+    const record = body as Record<string, unknown>;
+    const all = record.all === true;
+    const sessionKey =
+      typeof record.sessionKey === "string" &&
+      record.sessionKey.length > 0 &&
+      record.sessionKey.length <= 256
+        ? record.sessionKey
+        : null;
+    if (!all && !sessionKey) return new Response("bad revoke", { status: 400 });
+    await revokeOneTimeTickets<CallSocketSession>(
+      this.state.storage,
+      { prefix: TICKET_PREFIX },
+      all
+        ? undefined
+        : (metadata) => parseSession(metadata)?.sessionKey === sessionKey,
+    );
+    for (const ws of this.state.getWebSockets()) {
+      const session = this.socketSession(ws);
+      if (all || (session && session.sessionKey === sessionKey))
+        this.closeSocket(ws, all ? "account_revoked" : "session_revoked");
+    }
+    return new Response(null, { status: 204 });
   }
 
   private async handleIngest(request: Request): Promise<Response> {
@@ -182,6 +268,9 @@ export class CallSignalingDurableObject {
     if (!frame) return;
     const event = this.startEvent();
     try {
+      const actor =
+        this.actorApId ?? (await this.state.storage.get<string>(ACTOR_KEY));
+      if (!actor || !(await this.authorizeSocket(actor, ws))) return;
       const hub = await this.ensureHub();
       if (!hub) {
         this.send(ws, { t: "error", code: "no_session" });
@@ -195,6 +284,7 @@ export class CallSignalingDurableObject {
   }
 
   async webSocketClose(ws: DoWebSocket): Promise<void> {
+    this.socketSessions.delete(ws);
     try {
       ws.close();
     } catch {
@@ -209,6 +299,9 @@ export class CallSignalingDurableObject {
   async alarm(): Promise<void> {
     const event = this.startEvent();
     try {
+      const actor =
+        this.actorApId ?? (await this.state.storage.get<string>(ACTOR_KEY));
+      if (actor) await this.authorizeSockets(actor);
       const hub = await this.ensureHub();
       hub?.tick();
       const active = (hub?.activeCalls().length ?? 0) > 0;
@@ -239,6 +332,77 @@ export class CallSignalingDurableObject {
     await this.state.storage.put(ACTOR_KEY, actor);
     this.actorApId = actor;
     return true;
+  }
+
+  private socketSession(ws: DoWebSocket): CallSocketSession | null {
+    const cached = this.socketSessions.get(ws);
+    if (cached) return cached;
+    let stored: unknown;
+    try {
+      stored = ws.deserializeAttachment?.();
+    } catch {
+      return null;
+    }
+    const session = parseSession(stored);
+    if (session) this.socketSessions.set(ws, session);
+    return session;
+  }
+
+  private closeSocket(ws: DoWebSocket, reason: string): void {
+    this.socketSessions.delete(ws);
+    try {
+      ws.close(4001, reason);
+    } catch {
+      /* already closed */
+    }
+  }
+
+  private async isSessionCurrent(
+    actor: string,
+    session: CallSocketSession,
+  ): Promise<boolean> {
+    if (session.expiresAtMs <= Date.now()) return false;
+    const row = await getDb(this.env.DB).query.sessions.findFirst({
+      where: eq(sessions.id, session.sessionKey),
+      with: { member: true },
+    });
+    return Boolean(
+      row &&
+      row.memberId === actor &&
+      row.member &&
+      row.member.deletedAt === null &&
+      Date.parse(row.expiresAt) > Date.now() &&
+      Date.parse(row.expiresAt) === session.expiresAtMs,
+    );
+  }
+
+  private async authorizeSocket(
+    actor: string,
+    ws: DoWebSocket,
+  ): Promise<boolean> {
+    const session = this.socketSession(ws);
+    if (!session) {
+      this.closeSocket(ws, "session_revoked");
+      return false;
+    }
+    try {
+      if (await this.isSessionCurrent(actor, session)) return true;
+      this.closeSocket(
+        ws,
+        session.expiresAtMs <= Date.now()
+          ? "session_expired"
+          : "session_revoked",
+      );
+    } catch {
+      // A transient read failure cannot authorize delivery or close other sessions.
+    }
+    return false;
+  }
+
+  private async authorizeSockets(actor: string): Promise<void> {
+    await Promise.all(
+      this.state.getWebSockets().map((ws) => this.authorizeSocket(actor, ws)),
+    );
   }
 
   private async ensureHub(): Promise<CallHub | null> {
@@ -323,6 +487,7 @@ export class CallSignalingDurableObject {
   private async finishEvent(event: { firstWrite: number }): Promise<void> {
     try {
       await this.flushWrites(event.firstWrite);
+      while (this.deliveries.size > 0) await Promise.all([...this.deliveries]);
     } finally {
       this.activeEvents.delete(event);
       let firstNeeded = this.nextWrite;
@@ -355,11 +520,24 @@ export class CallSignalingDurableObject {
   }
 
   private send(ws: DoWebSocket, frame: HubToClientFrame): void {
-    try {
-      ws.send(JSON.stringify(frame));
-    } catch {
-      // socket gone; getWebSockets() will drop it
-    }
+    const previous = this.deliveryTails.get(ws) ?? Promise.resolve();
+    const delivery = previous
+      .catch(() => {})
+      .then(async () => {
+        const actor = this.actorApId;
+        if (!actor || !(await this.authorizeSocket(actor, ws))) return;
+        try {
+          ws.send(JSON.stringify(frame));
+        } catch {
+          /* socket gone */
+        }
+      });
+    this.deliveryTails.set(ws, delivery);
+    this.deliveries.add(delivery);
+    void delivery.then(
+      () => this.deliveries.delete(delivery),
+      () => this.deliveries.delete(delivery),
+    );
   }
 
   private async scheduleAlarm(force = false): Promise<void> {

@@ -66,6 +66,15 @@ function harness(runtime: "do" | "native") {
   const callDo = new CallSignalingDurableObject(state, {} as never);
   // Keep the real message boundary + state machine, replacing only external ports.
   (callDo as unknown as { hub: CallHub }).hub = hub;
+  (callDo as unknown as { actorApId: string }).actorApId = ACTOR;
+  (
+    callDo as unknown as { authorizeSocket: () => Promise<boolean> }
+  ).authorizeSocket = async () => true;
+  (
+    callDo as unknown as {
+      send: (ws: LocalSocket, frame: HubToClientFrame) => void;
+    }
+  ).send = (ws, frame) => ws.send(JSON.stringify(frame));
   const native = getSignalingHub({} as Env) as unknown as {
     users: Map<string, { hub: CallHub; sockets: Set<LocalSocket> }>;
     message(actor: string, socket: LocalSocket, raw: string): Promise<void>;

@@ -24,6 +24,7 @@ import {
   withRequiredBackgroundPublicOrigin,
 } from "../runtime/public-origin.ts";
 import { revokeRealtimeActorBestEffort } from "../runtime/realtime-hub.ts";
+import { revokeCallActorBestEffort } from "../runtime/signaling-hub.ts";
 
 // A lease is an execution fence, never the lifetime of a deletion reservation.
 // Expired operations remain in account_deletions and are acquired by a new
@@ -405,9 +406,10 @@ async function runOperation(
     ) as D1Statement,
   ]);
   await Promise.all(
-    targets.map((target) =>
+    targets.flatMap((target) => [
       revokeRealtimeActorBestEffort(env, target.actorApId),
-    ),
+      revokeCallActorBestEffort(env, target.actorApId),
+    ]),
   );
 }
 

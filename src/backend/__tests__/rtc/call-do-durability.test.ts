@@ -100,6 +100,9 @@ test("Cloudflare reentrant transitions await ordered snapshots before eviction",
     let inboundSettled = false;
     let inbound: Promise<unknown> = Promise.resolve();
     const object = new CallSignalingDurableObject(state, env);
+    (
+      object as unknown as { authorizeSocket: () => Promise<boolean> }
+    ).authorizeSocket = async () => true;
     const event = object
       .webSocketMessage(
         socket,
@@ -142,10 +145,11 @@ test("Cloudflare reentrant transitions await ordered snapshots before eviction",
     }
     expect(writtenStates).toEqual(["ringing", "connecting"]);
     expect((values.get("call:one") as CallRecord).state).toBe("connecting");
-    await new CallSignalingDurableObject(state, env).webSocketMessage(
-      socket,
-      '{"t":"resume","callId":"one"}',
-    );
+    const revived = new CallSignalingDurableObject(state, env);
+    (
+      revived as unknown as { authorizeSocket: () => Promise<boolean> }
+    ).authorizeSocket = async () => true;
+    await revived.webSocketMessage(socket, '{"t":"resume","callId":"one"}');
     expect(JSON.parse(frames.at(-1)!)).toEqual({
       t: "call-state",
       callId: "one",

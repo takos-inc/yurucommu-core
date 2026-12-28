@@ -39,6 +39,7 @@ import {
   findOrCreateOAuthActor,
 } from "../../routes/auth-helpers.ts";
 import { RealtimeStreamDO } from "../../runtime/realtime-stream-do.ts";
+import { CallSignalingDurableObject } from "../../runtime/call-signaling-do.ts";
 import type { IQueueMessage } from "../../runtime/queue.ts";
 import type { ObjectStore } from "../../runtime/types.ts";
 import type { Env } from "../../types.ts";
@@ -1180,7 +1181,7 @@ describe("Finding 8: Public-community Stories enforce members-only read access e
   });
 });
 
-describe("Finding 10: HTTP logout, session rotation, and account deletion revoke realtime streams", () => {
+describe("Finding 10: HTTP logout, session rotation, and account deletion revoke live streams", () => {
   class FakeStorage {
     private readonly map = new Map<string, unknown>();
     async get<T>(key: string) {
@@ -1257,10 +1258,54 @@ describe("Finding 10: HTTP logout, session rotation, and account deletion revoke
     return { namespace, getOrCreate };
   }
 
+  function createCallNamespace() {
+    const instances = new Map<string, { sockets: TrackingSocket[] }>();
+    const namespace = {
+      idFromName: (actorApId: string) => actorApId,
+      get: (actorApId: string) => ({
+        fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+          let entry = instances.get(actorApId);
+          if (!entry) {
+            entry = { sockets: [] };
+            instances.set(actorApId, entry);
+          }
+          const state = {
+            storage: new FakeStorage(),
+            acceptWebSocket: () => {},
+            getWebSockets: () =>
+              entry!.sockets.filter((socket) => !socket.closed),
+          };
+          const callDo = new CallSignalingDurableObject(
+            state as never,
+            {} as never,
+          );
+          const request =
+            input instanceof Request ? input : new Request(input, init);
+          return callDo.fetch(request);
+        },
+      }),
+    } as unknown as DurableObjectNamespace;
+    return {
+      namespace,
+      getOrCreate: (actorApId: string) => {
+        let entry = instances.get(actorApId);
+        if (!entry) {
+          entry = { sockets: [] };
+          instances.set(actorApId, entry);
+        }
+        return entry;
+      },
+    };
+  }
+
   test("logout, account switch, and account deletion revoke tickets and close live sockets while leaving unrelated sessions open", async () => {
     const { db } = await createTestDb();
     const { namespace, getOrCreate } = createRealtimeNamespace();
-    const env = makeEnv(db, { REALTIME_STREAM: namespace });
+    const calls = createCallNamespace();
+    const env = makeEnv(db, {
+      REALTIME_STREAM: namespace,
+      CALL_SIGNALING: calls.namespace,
+    });
     const app = createYurucommuBackendApp();
 
     const owner = await createActor(db, env, {
@@ -1308,6 +1353,18 @@ describe("Finding 10: HTTP logout, session rotation, and account deletion revoke
       expiresAtMs: Date.parse(exp),
     });
     entry.sockets.push(sock1, sock2);
+    const callEntry = calls.getOrCreate(owner.apId);
+    const callSock1 = new TrackingSocket();
+    callSock1.serializeAttachment({
+      sessionKey: sess1Key,
+      expiresAtMs: Date.parse(exp),
+    });
+    const callSock2 = new TrackingSocket();
+    callSock2.serializeAttachment({
+      sessionKey: sess2Key,
+      expiresAtMs: Date.parse(exp),
+    });
+    callEntry.sockets.push(callSock1, callSock2);
 
     // 1. Logout sess1 -> closes sock1 & revokes ticket1; sock2 stays open.
     const logoutRes = await app.fetch(
@@ -1317,6 +1374,8 @@ describe("Finding 10: HTTP logout, session rotation, and account deletion revoke
     expect(logoutRes.status).toBe(200);
     expect(sock1.closed).toBe(true);
     expect(sock2.closed).toBe(false);
+    expect(callSock1.closed).toBe(true);
+    expect(callSock2.closed).toBe(false);
 
     // Redeeming revoked ticket1 fails with 401.
     const ticket1Upgrade = await app.fetch(
@@ -1337,6 +1396,7 @@ describe("Finding 10: HTTP logout, session rotation, and account deletion revoke
     );
     expect(switchRes.status).toBe(200);
     expect(sock2.closed).toBe(true);
+    expect(callSock2.closed).toBe(true);
     const ticket2Upgrade = await app.fetch(
       new Request(
         `${APP_URL}/api/realtime/socket?actor=${encodeURIComponent(owner.apId)}&ticket=${encodeURIComponent(ticket2)}`,
@@ -1354,12 +1414,19 @@ describe("Finding 10: HTTP logout, session rotation, and account deletion revoke
       expiresAtMs: Date.parse(exp),
     });
     entry.sockets.push(sock3);
+    const callSock3 = new TrackingSocket();
+    callSock3.serializeAttachment({
+      sessionKey: sess3Key,
+      expiresAtMs: Date.parse(exp),
+    });
+    callEntry.sockets.push(callSock3);
     const delRes = await app.fetch(
       authedRequest("/api/actors/me/delete", "POST", "raw-sess-3"),
       env,
     );
     expect(delRes.status).toBe(200);
     expect(sock3.closed).toBe(true);
+    expect(callSock3.closed).toBe(true);
   });
 });
 
