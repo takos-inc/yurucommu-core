@@ -3,6 +3,7 @@ import {
   dmArchiveExpansions,
   dmPeerArchivedConversations,
   objects,
+  type D1Statement,
   type Database,
 } from "../../db/index.ts";
 import {
@@ -30,12 +31,17 @@ export function peerArchivedSql(
           WHERE expanded.actor_ap_id = old.actor_ap_id AND expanded.conversation_id = old.conversation_id)))`;
 }
 
-export async function setPeerArchived(
+/**
+ * Build the atomic per-peer archive statements (including one-time expansion of
+ * any legacy coarse conversation archive row). Callers run these inside a
+ * single guarded batch so peer archive mutations remain atomic.
+ */
+export function peerArchiveStatements(
   db: Database,
   scope: TalkReadScope,
   archive: boolean,
   now: string,
-): Promise<void> {
+): [D1Statement, D1Statement, D1Statement] {
   if (scope.kind !== "user")
     throw new TypeError("Peer archive requires a user conversation");
   // The original marker is never deleted/reinterpreted on GET. On an explicit
@@ -48,7 +54,7 @@ export async function setPeerArchived(
         WHERE expanded.actor_ap_id = old.actor_ap_id AND expanded.conversation_id = old.conversation_id)`;
   const common = sql`o.visibility = 'direct' AND o.type = 'Note' AND o.conversation = ${scope.thread}
     AND EXISTS (${oldMarker})`;
-  await applyTalkScopeWrite(db, scope, [
+  return [
     db
       .insert(dmPeerArchivedConversations)
       .select(
@@ -62,7 +68,7 @@ export async function setPeerArchived(
       WHERE ${common} AND p.recipient_ap_id = ${scope.viewer} AND o.attributed_to <> ${scope.viewer}
     `,
       )
-      .onConflictDoNothing(),
+      .onConflictDoNothing() as D1Statement,
     db
       .insert(dmArchiveExpansions)
       .select(
@@ -70,8 +76,8 @@ export async function setPeerArchived(
       SELECT ${scope.viewer}, ${scope.thread}, ${now} WHERE EXISTS (${oldMarker})
     `,
       )
-      .onConflictDoNothing(),
-    archive
+      .onConflictDoNothing() as D1Statement,
+    (archive
       ? db
           .insert(dmPeerArchivedConversations)
           .values({
@@ -88,6 +94,19 @@ export async function setPeerArchived(
               eq(dmPeerArchivedConversations.actorApId, scope.viewer),
               eq(dmPeerArchivedConversations.targetApId, scope.target),
             ),
-          ),
-  ]);
+          )) as D1Statement,
+  ];
+}
+
+export async function setPeerArchived(
+  db: Database,
+  scope: TalkReadScope,
+  archive: boolean,
+  now: string,
+): Promise<void> {
+  await applyTalkScopeWrite(
+    db,
+    scope,
+    peerArchiveStatements(db, scope, archive, now),
+  );
 }

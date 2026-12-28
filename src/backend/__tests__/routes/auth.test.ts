@@ -3,7 +3,10 @@ import { Hono } from "hono";
 
 import { FakeTime } from "#test/time";
 import authRoutes from "../../routes/auth.ts";
-import { LOGIN_LOCKOUT_CONFIG } from "../../lib/auth-lockout.ts";
+import {
+  GLOBAL_PASSWORD_LOCKOUT_CONFIG,
+  LOGIN_LOCKOUT_CONFIG,
+} from "../../lib/auth-lockout.ts";
 import { hashPassword } from "../../lib/crypto.ts";
 import { actors, sessions } from "../../../db/index.ts";
 import { createTestDb } from "../helpers/d1-semantics.ts";
@@ -648,6 +651,142 @@ test("GET /api/auth/accounts omits soft-deleted sub-accounts", async () => {
   };
   expect(body.current_ap_id).toBe(ownerApId);
   expect(body.accounts.map((a) => a.ap_id)).toEqual([ownerApId, activeSubApId]);
+});
+
+test("auth login lockout - rotating leftmost X-Forwarded-For cannot bypass lockout behind appending proxy", async () => {
+  const hashedPassword = await hashPassword("correct-password");
+  const time = new FakeTime(new Date("2026-02-18T00:00:00.000Z"));
+  try {
+    const { app, env } = await createAuthTestApp(hashedPassword, {
+      TAKOS_TRUST_PROXY: "true",
+    });
+
+    // Attacker rotates leftmost XFF on every request; appending proxy puts real
+    // attacker IP on the right. Lockout must trip on attempt 5.
+    for (let i = 1; i <= 4; i++) {
+      const { res } = await request(
+        app,
+        env,
+        "/api/auth/login",
+        { password: "wrong-password" },
+        { "X-Forwarded-For": `198.51.100.${i}, 203.0.113.88` },
+      );
+      expect(res.status).toBe(401);
+    }
+
+    const { res: lockedRes } = await request(
+      app,
+      env,
+      "/api/auth/login",
+      { password: "wrong-password" },
+      { "X-Forwarded-For": "198.51.100.5, 203.0.113.88" },
+    );
+    expect(lockedRes.status).toBe(429);
+    assert_not_null(lockedRes.headers.get("Retry-After"));
+
+    // Same real attacker IP is also locked out on /api/auth/mobile/login even
+    // with a fresh spoofed leftmost XFF and the correct password.
+    const { res: mobileLocked } = await request(
+      app,
+      env,
+      "/api/auth/mobile/login",
+      { password: "correct-password" },
+      { "X-Forwarded-For": "198.51.100.99, 203.0.113.88" },
+    );
+    expect(mobileLocked.status).toBe(429);
+
+    // An already-locked single IP continuing to fail must NOT trip the global
+    // lockout for another legitimate IP.
+    for (let i = 0; i < 30; i++) {
+      const { res } = await request(
+        app,
+        env,
+        "/api/auth/login",
+        { password: "wrong-password" },
+        { "X-Forwarded-For": `198.51.100.${100 + i}, 203.0.113.88` },
+      );
+      expect(res.status).toBe(429);
+    }
+
+    const { res: legitOwner } = await request(
+      app,
+      env,
+      "/api/auth/login",
+      { password: "correct-password" },
+      { "X-Forwarded-For": "203.0.113.99" },
+    );
+    expect(legitOwner.status).toBe(200);
+  } finally {
+    time.restore();
+  }
+});
+
+test("auth login lockout - global password throttle locks out distributed multi-IP brute force", async () => {
+  const hashedPassword = await hashPassword("correct-password");
+  const time = new FakeTime(new Date("2026-02-18T00:00:00.000Z"));
+  try {
+    const { app, env } = await createAuthTestApp(hashedPassword, {
+      TAKOS_TRUST_PROXY: "generic",
+    });
+
+    const maxGlobal = GLOBAL_PASSWORD_LOCKOUT_CONFIG.maxFailedAttempts;
+    // Distribute failed guesses across unique real IPs (1 failure per IP so no
+    // per-IP lockout trips), alternating web and mobile login endpoints.
+    for (let i = 1; i < maxGlobal; i++) {
+      const path = i % 2 === 0 ? "/api/auth/mobile/login" : "/api/auth/login";
+      const { res } = await request(
+        app,
+        env,
+        path,
+        { password: "wrong-password" },
+        { "X-Real-IP": `198.51.100.${i}` },
+      );
+      expect(res.status).toBe(401);
+    }
+
+    // Attempt `maxGlobal` from yet another fresh IP trips the global lockout.
+    const { res: globalTrip } = await request(
+      app,
+      env,
+      "/api/auth/login",
+      { password: "wrong-password" },
+      { "X-Real-IP": `198.51.100.${maxGlobal}` },
+    );
+    expect(globalTrip.status).toBe(429);
+    assert_not_null(globalTrip.headers.get("Retry-After"));
+
+    // Subsequent attempts from a brand-new IP are rejected on both endpoints.
+    const { res: blockedWeb } = await request(
+      app,
+      env,
+      "/api/auth/login",
+      { password: "correct-password" },
+      { "X-Real-IP": "203.0.113.200" },
+    );
+    expect(blockedWeb.status).toBe(429);
+
+    const { res: blockedMobile } = await request(
+      app,
+      env,
+      "/api/auth/mobile/login",
+      { password: "correct-password" },
+      { "X-Real-IP": "203.0.113.201" },
+    );
+    expect(blockedMobile.status).toBe(429);
+
+    // After the global lockout window elapses, legitimate login succeeds.
+    time.tick(GLOBAL_PASSWORD_LOCKOUT_CONFIG.lockoutMs + 1_000);
+    const { res: recovered } = await request(
+      app,
+      env,
+      "/api/auth/login",
+      { password: "correct-password" },
+      { "X-Real-IP": "203.0.113.202" },
+    );
+    expect(recovered.status).toBe(200);
+  } finally {
+    time.restore();
+  }
 });
 
 /** Helper: assert value is not null */

@@ -31,6 +31,7 @@ import {
   announces,
   blocks,
   bookmarks,
+  communities,
   deliveryFanouts,
   follows,
   inbox,
@@ -1278,4 +1279,141 @@ test("agent notifications apply shared moderation eligibility before the limit",
   expect(
     result.__body.data.notifications.map((notification) => notification.id),
   ).toEqual([allowedActivity]);
+});
+
+test("agent get_timeline, search_posts, and get_trending exclude Stories and communityApId-scoped rows", async () => {
+  const db = await freshDb();
+  const author = await insertLocalActor(db, "story-author");
+  const privateCommunity = `${APP_URL}/ap/groups/private-room`;
+  const publicCommunity = `${APP_URL}/ap/groups/public-room`;
+  await db.insert(communities).values([
+    {
+      apId: privateCommunity,
+      preferredUsername: "private-room",
+      name: "Private Room",
+      inbox: `${privateCommunity}/inbox`,
+      outbox: `${privateCommunity}/outbox`,
+      followersUrl: `${privateCommunity}/followers`,
+      visibility: "private",
+      publicKeyPem: "pub",
+      privateKeyPem: "priv",
+      createdBy: author,
+    },
+    {
+      apId: publicCommunity,
+      preferredUsername: "public-room",
+      name: "Public Room",
+      inbox: `${publicCommunity}/inbox`,
+      outbox: `${publicCommunity}/outbox`,
+      followersUrl: `${publicCommunity}/followers`,
+      visibility: "public",
+      publicKeyPem: "pub",
+      privateKeyPem: "priv",
+      createdBy: author,
+    },
+  ]);
+
+  const publicNoteId = await insertPost(
+    db,
+    author,
+    "public-note",
+    "normal publicpost #publictag",
+    isoMinutesAgo(10),
+    "[]",
+  );
+
+  // Local Stories inherit objects table defaults visibility="public" and
+  // audienceJson="[]". None of personal, private-community, public-community,
+  // or expired Stories may leak through unauthenticated takos-tools queries.
+  const personalStoryId = `${APP_URL}/ap/objects/story-personal`;
+  const privateCommunityStoryId = `${APP_URL}/ap/objects/story-priv-comm`;
+  const publicCommunityStoryId = `${APP_URL}/ap/objects/story-pub-comm`;
+  const expiredStoryId = `${APP_URL}/ap/objects/story-expired`;
+  const communityApIdOnlyNoteId = `${APP_URL}/ap/objects/note-comm-only`;
+
+  await db.insert(objects).values([
+    {
+      apId: personalStoryId,
+      type: "Story",
+      attributedTo: author,
+      content: "secret personal story publicpost #personalstorytag",
+      visibility: "public",
+      audienceJson: "[]",
+      communityApId: null,
+      endTime: new Date(Date.now() + 3_600_000).toISOString(),
+      published: isoMinutesAgo(5),
+    },
+    {
+      apId: privateCommunityStoryId,
+      type: "Story",
+      attributedTo: author,
+      content: "secret private story publicpost #privatestorytag",
+      visibility: "public",
+      audienceJson: "[]",
+      communityApId: privateCommunity,
+      endTime: new Date(Date.now() + 3_600_000).toISOString(),
+      published: isoMinutesAgo(4),
+    },
+    {
+      apId: publicCommunityStoryId,
+      type: "Story",
+      attributedTo: author,
+      content: "secret public-comm story publicpost #pubcommstorytag",
+      visibility: "public",
+      audienceJson: "[]",
+      communityApId: publicCommunity,
+      endTime: new Date(Date.now() + 3_600_000).toISOString(),
+      published: isoMinutesAgo(3),
+    },
+    {
+      apId: expiredStoryId,
+      type: "Story",
+      attributedTo: author,
+      content: "expired story publicpost #expiredstorytag",
+      visibility: "public",
+      audienceJson: "[]",
+      communityApId: null,
+      endTime: "2020-01-01T00:00:00.000Z",
+      published: isoMinutesAgo(2),
+    },
+    {
+      apId: communityApIdOnlyNoteId,
+      type: "Note",
+      attributedTo: author,
+      content: "community-column note publicpost #commcoltag",
+      visibility: "public",
+      audienceJson: "[]",
+      communityApId: privateCommunity,
+      published: isoMinutesAgo(1),
+    },
+  ]);
+
+  const timelineRes = (await getTimeline(ctxFor(db), {}, null)) as unknown as {
+    __body: { data: { posts: Array<{ ap_id: string }> } };
+  };
+  expect(timelineRes.__body.data.posts.map((p) => p.ap_id)).toEqual([
+    publicNoteId,
+  ]);
+
+  const searchRes = (await handleSearchPosts(
+    ctxFor(db),
+    { query: "publicpost" },
+    null,
+  )) as unknown as {
+    __body: { data: { posts: Array<{ ap_id: string }> } };
+  };
+  expect(searchRes.__body.data.posts.map((p) => p.ap_id)).toEqual([
+    publicNoteId,
+  ]);
+
+  const trendingRes = (await handleGetTrending(
+    ctxFor(db),
+    {},
+    null,
+  )) as unknown as {
+    __body: { data: { trending: Array<{ tag: string }> } };
+  };
+  expect(trendingRes.__body.data.trending.map((t) => t.tag)).toEqual([
+    "publictag",
+  ]);
 });

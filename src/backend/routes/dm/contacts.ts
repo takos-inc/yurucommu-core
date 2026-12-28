@@ -367,6 +367,7 @@ contacts.get("/contacts", async (c) => {
         AND incoming.visibility = 'direct' AND incoming.type = 'Note'
         AND incoming.conversation IS NOT NULL
         AND ${operatorActorNotBlockedSql(sql`incoming.attributed_to`)}
+        AND NOT ${peerArchivedSql(sql`${actor.ap_id}`, sql`incoming.attributed_to`, sql`incoming.conversation`)}
     ) incoming_pairs
     WHERE NOT EXISTS (
       SELECT 1 FROM object_recipients reply_to JOIN objects reply ON reply.ap_id = reply_to.object_ap_id

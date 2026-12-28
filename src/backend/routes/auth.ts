@@ -28,6 +28,7 @@ import {
 import {
   clearLoginLockout,
   getLoginLockoutStatus,
+  GLOBAL_PASSWORD_LOCKOUT_CONFIG,
   recordFailedLoginAttempt,
 } from "../lib/auth-lockout.ts";
 import { getClientIP } from "../lib/client-ip.ts";
@@ -181,6 +182,68 @@ auth.get("/me", async (c) => {
   });
 });
 
+const GLOBAL_PASSWORD_LOCKOUT_KEY = "password-global:instance";
+
+async function checkPasswordLockout(
+  kv: Env["KV"],
+  clientIp: string,
+): Promise<{ locked: boolean; retryAfterSeconds: number }> {
+  const [ipStatus, globalStatus] = await Promise.all([
+    getLoginLockoutStatus(kv, `password:${clientIp}`),
+    getLoginLockoutStatus(
+      kv,
+      GLOBAL_PASSWORD_LOCKOUT_KEY,
+      undefined,
+      GLOBAL_PASSWORD_LOCKOUT_CONFIG,
+    ),
+  ]);
+  if (ipStatus.locked || globalStatus.locked) {
+    return {
+      locked: true,
+      retryAfterSeconds: Math.max(
+        ipStatus.retryAfterSeconds,
+        globalStatus.retryAfterSeconds,
+      ),
+    };
+  }
+  return { locked: false, retryAfterSeconds: 0 };
+}
+
+async function recordPasswordFailure(
+  kv: Env["KV"],
+  clientIp: string,
+): Promise<{ locked: boolean; retryAfterSeconds: number }> {
+  const [ipStatus, globalStatus] = await Promise.all([
+    recordFailedLoginAttempt(kv, `password:${clientIp}`),
+    recordFailedLoginAttempt(
+      kv,
+      GLOBAL_PASSWORD_LOCKOUT_KEY,
+      undefined,
+      GLOBAL_PASSWORD_LOCKOUT_CONFIG,
+    ),
+  ]);
+  if (ipStatus.locked || globalStatus.locked) {
+    return {
+      locked: true,
+      retryAfterSeconds: Math.max(
+        ipStatus.retryAfterSeconds,
+        globalStatus.retryAfterSeconds,
+      ),
+    };
+  }
+  return { locked: false, retryAfterSeconds: 0 };
+}
+
+async function clearPasswordLockout(
+  kv: Env["KV"],
+  clientIp: string,
+): Promise<void> {
+  await Promise.all([
+    clearLoginLockout(kv, `password:${clientIp}`),
+    clearLoginLockout(kv, GLOBAL_PASSWORD_LOCKOUT_KEY),
+  ]);
+}
+
 // パスワード認証
 auth.post("/login", async (c) => {
   const config = getAuthConfig(c.env);
@@ -189,9 +252,8 @@ auth.post("/login", async (c) => {
   }
 
   const clientIp = getClientIP(c);
-  const lockoutKey = `password:${clientIp}`;
 
-  const lockoutStatus = await getLoginLockoutStatus(c.env.KV, lockoutKey);
+  const lockoutStatus = await checkPasswordLockout(c.env.KV, clientIp);
   if (lockoutStatus.locked) {
     c.header("Retry-After", String(lockoutStatus.retryAfterSeconds));
     return c.json(lockoutErrorResponse(lockoutStatus.retryAfterSeconds), 429);
@@ -224,7 +286,7 @@ auth.post("/login", async (c) => {
   }
 
   if (!isValid) {
-    const failedStatus = await recordFailedLoginAttempt(c.env.KV, lockoutKey);
+    const failedStatus = await recordPasswordFailure(c.env.KV, clientIp);
     if (failedStatus.locked) {
       c.header("Retry-After", String(failedStatus.retryAfterSeconds));
       return c.json(lockoutErrorResponse(failedStatus.retryAfterSeconds), 429);
@@ -251,7 +313,7 @@ auth.post("/login", async (c) => {
     "password login rotation",
     { expectedActor: actorData },
   );
-  await clearLoginLockout(c.env.KV, lockoutKey);
+  await clearPasswordLockout(c.env.KV, clientIp);
 
   return c.json({ success: true });
 });
@@ -281,8 +343,7 @@ auth.post("/mobile/login", async (c) => {
   }
 
   const clientIp = getClientIP(c);
-  const lockoutKey = `password:${clientIp}`;
-  const lockoutStatus = await getLoginLockoutStatus(c.env.KV, lockoutKey);
+  const lockoutStatus = await checkPasswordLockout(c.env.KV, clientIp);
   if (lockoutStatus.locked) {
     c.header("Retry-After", String(lockoutStatus.retryAfterSeconds));
     return c.json(lockoutErrorResponse(lockoutStatus.retryAfterSeconds), 429);
@@ -297,7 +358,7 @@ auth.post("/mobile/login", async (c) => {
     ? await verifyBootstrapOrPassword(password, c.env.AUTH_PASSWORD_HASH)
     : false;
   if (!isValid) {
-    const failedStatus = await recordFailedLoginAttempt(c.env.KV, lockoutKey);
+    const failedStatus = await recordPasswordFailure(c.env.KV, clientIp);
     if (failedStatus.locked) {
       c.header("Retry-After", String(failedStatus.retryAfterSeconds));
       return c.json(lockoutErrorResponse(failedStatus.retryAfterSeconds), 429);
@@ -316,7 +377,7 @@ auth.post("/mobile/login", async (c) => {
     "mobile password login rotation",
     { setCookie: false, expectedActor: actorData },
   );
-  await clearLoginLockout(c.env.KV, lockoutKey);
+  await clearPasswordLockout(c.env.KV, clientIp);
   return c.json(mobileSessionResponse(sessionId));
 });
 
