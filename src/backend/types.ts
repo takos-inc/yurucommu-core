@@ -136,12 +136,15 @@ export interface EnvVars {
   // Declare the reverse-proxy type so the client-IP resolver trusts the right
   // forwarding header (opt-in; a worker fronted directly by a client cannot
   // spoof its own IP otherwise). Accepted values:
-  //   "generic" — nginx / Caddy / Traefik: trust X-Forwarded-For (leftmost) /
-  //               X-Real-IP, and IGNORE a client-settable CF-Connecting-IP.
-  //   "cf"      — a Cloudflare front (incl. cloudflared tunnel): trust
+  //   "generic" / "xff" — nginx / Caddy / Traefik: trust X-Real-IP first, then
+  //               rightmost untrusted X-Forwarded-For hop (optional `:N` hop
+  //               count, e.g. "generic:2"), and IGNORE client-settable
   //               CF-Connecting-IP.
-  //   "true" / "1" — legacy alias: behaves like "generic" but keeps a
-  //               CF-Connecting-IP fallback for back-compat.
+  //   "cf"      — a Cloudflare front (incl. cloudflared tunnel): trust
+  //               CF-Connecting-IP first, then X-Real-IP / rightmost XFF.
+  //   "true" / "1" — legacy alias: behaves like "generic" (1 hop) but keeps a
+  //               CF-Connecting-IP fallback when neither X-Real-IP nor XFF is
+  //               present for back-compat.
   // The genuine Cloudflare edge (unspoofable request.cf) always trusts
   // CF-Connecting-IP with no opt-in.
   TAKOS_TRUST_PROXY?: string;
@@ -181,6 +184,8 @@ export type Env = {
 
 export type Variables = {
   actor: Actor | null;
+  sessionKey?: string | null;
+  sessionExpiresAt?: string | null;
   db: Database;
   /** Internal app-instance identity used to isolate in-memory cache fallback. */
   cacheNamespace?: object;

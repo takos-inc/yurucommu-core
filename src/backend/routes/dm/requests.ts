@@ -9,11 +9,13 @@ import {
   gt,
   inArray,
   isNotNull,
+  not,
   or,
   sql,
 } from "drizzle-orm";
 import {
   activities,
+  inbox,
   objects,
   runBatch,
   type D1Statement,
@@ -24,6 +26,10 @@ import {
   recipientObjectIds,
   resolveConversationId,
 } from "../../lib/dm-conversation-queries.ts";
+import {
+  peerArchivedSql,
+  peerArchiveStatements,
+} from "../../lib/talk-peer-archives.ts";
 import {
   buildActorInfoMap,
   formatActorProfile,
@@ -78,6 +84,13 @@ requests.get("/requests", async (c) => {
         // recipient-membership semantics.
         inArray(objects.apId, recipientObjectIds(db, actor.ap_id)),
         operatorActorNotBlockedSql(sql`${objects.attributedTo}`),
+        not(
+          peerArchivedSql(
+            sql`${actor.ap_id}`,
+            sql`${objects.attributedTo}`,
+            sql`${objects.conversation}`,
+          ),
+        ),
         sql`NOT EXISTS (
           SELECT 1 FROM object_recipients reply_to
           JOIN objects reply ON reply.ap_id = reply_to.object_ap_id
@@ -114,7 +127,8 @@ requests.get("/requests", async (c) => {
   return c.json({ requests: result });
 });
 
-// Reject request = delete messages from a sender and optionally block
+// Reject request = remove exclusively-received remote request messages or
+// dismiss/archive shared local-sender requests per-actor, and optionally block.
 requests.on(
   "POST",
   ["/requests/reject", "/requests/reject-pending"],
@@ -123,24 +137,34 @@ requests.on(
     if (!actor) return c.json({ error: "Unauthorized" }, 401);
     const db = c.get("db");
 
-    const body = await c.req.json<{ sender_ap_id: string; block?: boolean }>();
-    if (!body.sender_ap_id) {
+    const body = await c.req.json<{
+      sender_ap_id?: unknown;
+      block?: boolean;
+    }>();
+    if (
+      typeof body.sender_ap_id !== "string" ||
+      body.sender_ap_id.trim().length === 0
+    ) {
       return c.json({ error: "sender_ap_id is required" }, 400);
+    }
+    const senderApId = body.sender_ap_id;
+    if (senderApId === actor.ap_id) {
+      return c.json({ error: "Cannot reject requests from yourself" }, 400);
     }
 
     const baseUrl = c.env.APP_URL;
     // Resolve to the STORED conversation id (legacy- or current-scheme) so a
-    // pre-migration thread is actually matched by the deletes below.
+    // pre-migration thread is actually matched by the cleanup below.
     const conversationId = await resolveConversationId(
       db,
       baseUrl,
       actor.ap_id,
-      body.sender_ap_id,
+      senderApId,
     );
 
     // One exact owner predicate, including the authenticated recipient, for every
     // cleanup stage. The same sender's DM to another local recipient may share a
-    // historical conversation ID; that is not this viewer's request to delete.
+    // historical conversation ID; that is not this viewer's request to act on.
     // A legacy/corrupt public row can also share the conversation string;
     // omitting the direct-Note scope from
     // only the Activity/recipient subqueries would delete that survivor's
@@ -150,7 +174,7 @@ requests.on(
         eq(objects.conversation, conversationId),
         eq(objects.visibility, "direct"),
         eq(objects.type, "Note"),
-        eq(objects.attributedTo, body.sender_ap_id),
+        eq(objects.attributedTo, senderApId),
         inArray(objects.apId, recipientObjectIds(db, actor.ap_id)),
         afterApId ? gt(objects.apId, afterApId) : undefined,
       );
@@ -158,82 +182,185 @@ requests.on(
     const pending = sql`NOT EXISTS (
     SELECT 1 FROM object_recipients reply_to
     JOIN objects reply ON reply.ap_id=reply_to.object_ap_id
-    WHERE reply_to.recipient_ap_id=${body.sender_ap_id} AND reply_to.type='to'
+    WHERE reply_to.recipient_ap_id=${senderApId} AND reply_to.type='to'
       AND reply.conversation=${conversationId} AND reply.attributed_to=${actor.ap_id}
       AND reply.visibility='direct' AND reply.type='Note'
   )`;
 
+    const notArchived = sql`NOT ${peerArchivedSql(
+      sql`${actor.ap_id}`,
+      sql`${senderApId}`,
+      sql`${conversationId}`,
+    )}`;
+
+    const hasPendingIncoming = sql`EXISTS (
+    SELECT 1 FROM objects incoming
+    JOIN object_recipients addressed ON addressed.object_ap_id = incoming.ap_id
+    WHERE incoming.conversation = ${conversationId}
+      AND incoming.visibility = 'direct'
+      AND incoming.type = 'Note'
+      AND incoming.attributed_to = ${senderApId}
+      AND addressed.recipient_ap_id = ${actor.ap_id}
+      AND addressed.type = 'to'
+  )`;
+
+    const otherRecipientExists = sql`EXISTS (
+    SELECT 1 FROM object_recipients other_r
+    WHERE other_r.object_ap_id = ${objects.apId}
+      AND other_r.type = 'to'
+      AND other_r.recipient_ap_id <> ${actor.ap_id}
+  )`;
+
     try {
-      // Also reject a stale empty page: acceptance must not become a false ACK.
+      // Require an active, unreplied, unarchived incoming DM request from
+      // senderApId addressed to actor.ap_id; an already-accepted conversation
+      // or empty/stale request must never return a false ACK or apply blocks.
       const available = await db
-        .select({ pending })
+        .select({ pending, notArchived, hasPendingIncoming })
         .from(sql`(SELECT 1)`)
         .get();
-      if (!available?.pending) throw new RequestChangedError();
+      if (
+        !available?.pending ||
+        !available?.notArchived ||
+        !available?.hasPendingIncoming
+      ) {
+        throw new RequestChangedError();
+      }
       let cursor: string | undefined;
+      let hasDismissedShared = false;
       while (true) {
         const page = await db
-          .select({ apId: objects.apId })
+          .select({
+            apId: objects.apId,
+            isLocal: objects.isLocal,
+            hasOtherRecipient: otherRecipientExists,
+          })
           .from(objects)
           .where(senderMessageWhere(cursor))
           .orderBy(asc(objects.apId))
           .limit(REJECT_PAGE_SIZE);
         if (page.length === 0) break;
 
-        const apIds = page.map((row) => row.apId);
-        const plan = await prepareObjectsDeleteCascade(db, apIds, c.env.MEDIA);
-        if (plan.objects.length !== apIds.length)
-          throw new RequestChangedError();
-        const unchanged = db
-          .select({ count: sql<number>`count(*)` })
-          .from(objects)
-          .where(
-            and(
-              senderMessageWhere(),
-              or(
-                ...plan.objects.map((obj) =>
-                  and(
-                    eq(objects.apId, obj.apId),
-                    eq(objects.attachmentsJson, obj.attachmentsJson),
+        // Local-sender DMs (isLocal !== 0) share a single `objects` row and
+        // sender-owned R2 media between sender and recipient; multi-recipient
+        // DMs are likewise shared across recipients. Never hard-delete shared
+        // rows or purge another local user's R2 media — dismiss per-actor only.
+        const deletableApIds: string[] = [];
+        const dismissedApIds: string[] = [];
+        for (const row of page) {
+          if (row.isLocal === 0 && !row.hasOtherRecipient) {
+            deletableApIds.push(row.apId);
+          } else {
+            dismissedApIds.push(row.apId);
+          }
+        }
+
+        if (deletableApIds.length > 0) {
+          const plan = await prepareObjectsDeleteCascade(
+            db,
+            deletableApIds,
+            c.env.MEDIA,
+          );
+          if (plan.objects.length !== deletableApIds.length)
+            throw new RequestChangedError();
+          const unchanged = db
+            .select({ count: sql<number>`count(*)` })
+            .from(objects)
+            .where(
+              and(
+                senderMessageWhere(),
+                sql`${objects.isLocal} = 0`,
+                sql`NOT ${otherRecipientExists}`,
+                or(
+                  ...plan.objects.map((obj) =>
+                    and(
+                      eq(objects.apId, obj.apId),
+                      eq(objects.attachmentsJson, obj.attachmentsJson),
+                    ),
                   ),
                 ),
               ),
+            );
+          const guarded = createGuardedDatabase(db, () =>
+            admissionGuard(
+              db,
+              and(pending, sql`(${unchanged})=${deletableApIds.length}`)!,
+              () => new RequestChangedError(),
             ),
           );
+          // The assertion, activity/projection cleanup, media intents, children
+          // and final object deletion commit together. A reply winning before
+          // this batch causes zero effects; no caller may split this page.
+          await runBatch(guarded, [
+            ...activityDeleteCascadeStatements(
+              db,
+              inArray(activities.objectApId, deletableApIds),
+            ),
+            ...plan.mediaStatements,
+            ...plan.batches.flat(),
+            db
+              .delete(objects)
+              .where(inArray(objects.apId, deletableApIds)) as D1Statement,
+          ]);
+          await purgeMediaBlobs(db, c.env.MEDIA, plan.mediaKeys);
+        }
+
+        if (dismissedApIds.length > 0) {
+          hasDismissedShared = true;
+          const guarded = createGuardedDatabase(db, () =>
+            admissionGuard(db, pending, () => new RequestChangedError()),
+          );
+          // Remove only the rejecting viewer's own inbox notifications for the
+          // shared messages; preserve the sender's objects, object_recipients,
+          // activities, media_uploads, and R2 blobs intact.
+          await runBatch(guarded, [
+            db
+              .delete(inbox)
+              .where(
+                and(
+                  eq(inbox.actorApId, actor.ap_id),
+                  inArray(
+                    inbox.activityApId,
+                    db
+                      .select({ apId: activities.apId })
+                      .from(activities)
+                      .where(inArray(activities.objectApId, dismissedApIds)),
+                  ),
+                ),
+              ) as D1Statement,
+          ]);
+        }
+
+        cursor = page.at(-1)?.apId;
+        if (!cursor || page.length < REJECT_PAGE_SIZE) break;
+      }
+
+      if (hasDismissedShared) {
         const guarded = createGuardedDatabase(db, () =>
-          admissionGuard(
+          admissionGuard(db, pending, () => new RequestChangedError()),
+        );
+        await runBatch(
+          guarded,
+          peerArchiveStatements(
             db,
-            and(pending, sql`(${unchanged})=${apIds.length}`)!,
-            () => new RequestChangedError(),
+            {
+              viewer: actor.ap_id,
+              kind: "user",
+              target: senderApId,
+              thread: conversationId,
+              epoch: "",
+            },
+            true,
+            new Date().toISOString(),
           ),
         );
-        // The assertion, activity/projection cleanup, media intents, children and
-        // final object deletion commit together. A reply winning before this
-        // batch causes zero effects; no caller may split this logical page.
-        await runBatch(guarded, [
-          ...activityDeleteCascadeStatements(
-            db,
-            inArray(activities.objectApId, apIds),
-          ),
-          ...plan.mediaStatements,
-          ...plan.batches.flat(),
-          db.delete(objects).where(inArray(objects.apId, apIds)) as D1Statement,
-        ]);
-        await purgeMediaBlobs(db, c.env.MEDIA, plan.mediaKeys);
-
-        cursor = apIds.at(-1);
-        if (!cursor || page.length < REJECT_PAGE_SIZE) break;
       }
 
       if (body.block) {
         const guarded = createGuardedDatabase(db, () =>
           admissionGuard(db, pending, () => new RequestChangedError()),
         );
-        await blockActorAndSeverFollowPair(
-          guarded,
-          actor.ap_id,
-          body.sender_ap_id,
-        );
+        await blockActorAndSeverFollowPair(guarded, actor.ap_id, senderApId);
       }
     } catch (error) {
       if (!(error instanceof RequestChangedError)) throw error;

@@ -124,6 +124,17 @@ describe("npm package publication authentication", () => {
     ).toBeLessThan(workflow.indexOf("bun install --frozen-lockfile"));
     expect(workflow).not.toContain("actions/cache@");
     expect(workflow).toContain("bun run deploy -- yurucommu-package-family");
+    expect(workflow).toContain('YURUCOMMU_DEFER_REGISTRY_CONSUMER: "1"');
+    expect(workflow).toContain("verify-registry-consumer:");
+    expect(workflow).toContain("needs: publish");
+    const verifyJob = workflow.slice(
+      workflow.indexOf("verify-registry-consumer:"),
+    );
+    expect(verifyJob).not.toContain("id-token:");
+    expect(verifyJob).not.toContain("environment: npm-release");
+    expect(verifyJob).toContain(
+      'bun run check:packed-consumer -- --registry-version "${YURUCOMMU_EXPECTED_RELEASE_TAG#v}"',
+    );
     expect(workflow).not.toMatch(/run: npm publish/u);
   });
 });

@@ -56,14 +56,8 @@ function normalizeContentType(contentType: string): string {
   return contentType.split(";")[0].trim().toLowerCase();
 }
 
-function shouldSandboxHostedResponse(contentType: string): boolean {
-  const normalized = normalizeContentType(contentType);
-  return (
-    SANDBOXED_CONTENT_TYPES.has(normalized) ||
-    normalized === "text/xml" ||
-    normalized === "application/xml" ||
-    normalized.endsWith("+xml")
-  );
+function isValidHeaderValue(value: string): boolean {
+  return value.length > 0 && value.length <= 256 && !/[\r\n\0]/.test(value);
 }
 
 function applyHostedSecurityHeaders(
@@ -88,17 +82,17 @@ function applyHostedSecurityHeaders(
     ].join(", "),
   );
 
-  if (shouldSandboxHostedResponse(contentType)) {
-    const normalized = normalizeContentType(contentType);
-    const xmlDocument =
-      normalized === "text/xml" ||
-      normalized === "application/xml" ||
-      (normalized.endsWith("+xml") && !SANDBOXED_CONTENT_TYPES.has(normalized));
-    headers.set(
-      "Content-Security-Policy",
-      xmlDocument ? XML_DOCUMENT_CSP : HOSTED_APP_DOCUMENT_CSP,
-    );
-  }
+  const normalized = normalizeContentType(contentType);
+  const xmlDocument =
+    normalized === "text/xml" ||
+    normalized === "application/xml" ||
+    (normalized.endsWith("+xml") && !SANDBOXED_CONTENT_TYPES.has(normalized));
+  // Every hosted response is sandboxed, including unknown or user supplied
+  // content types. XML documents receive the stricter no-script policy.
+  headers.set(
+    "Content-Security-Policy",
+    xmlDocument ? XML_DOCUMENT_CSP : HOSTED_APP_DOCUMENT_CSP,
+  );
 }
 
 function createHostedHeaders(
@@ -228,10 +222,24 @@ appsApiRoutes.post(
         );
       }
 
-      const contentType =
-        typeof file.contentType === "string" && file.contentType
-          ? file.contentType
-          : inferContentType(normalizedPath);
+      let contentType: string;
+      if (file.contentType !== undefined) {
+        if (
+          typeof file.contentType !== "string" ||
+          !isValidHeaderValue(file.contentType.trim())
+        ) {
+          return c.json(
+            {
+              error: "invalid_request",
+              error_description: `Invalid contentType for file: ${file.path}`,
+            },
+            400,
+          );
+        }
+        contentType = file.contentType.trim();
+      } else {
+        contentType = inferContentType(normalizedPath);
+      }
 
       const media = c.env.MEDIA;
       if (!media) {

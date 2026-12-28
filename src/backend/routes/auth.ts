@@ -29,6 +29,7 @@ import {
 import {
   clearLoginLockout,
   getLoginLockoutStatus,
+  GLOBAL_PASSWORD_LOCKOUT_CONFIG,
   recordFailedLoginAttempt,
 } from "../lib/auth-lockout.ts";
 import { getClientIP } from "../lib/client-ip.ts";
@@ -49,6 +50,7 @@ import { deleteSessionSafely, rotateSession } from "./auth-session.ts";
 import { logger } from "../lib/logger.ts";
 import { rawSessionCredential } from "../lib/session-actor.ts";
 import { deleteSessionWebPushers } from "../lib/notification-pushers.ts";
+import { revokeRealtimeSessionBestEffort } from "../runtime/realtime-hub.ts";
 
 const log = logger.child({ component: "auth" });
 
@@ -181,6 +183,68 @@ auth.get("/me", async (c) => {
   });
 });
 
+const GLOBAL_PASSWORD_LOCKOUT_KEY = "password-global:instance";
+
+async function checkPasswordLockout(
+  kv: Env["KV"],
+  clientIp: string,
+): Promise<{ locked: boolean; retryAfterSeconds: number }> {
+  const [ipStatus, globalStatus] = await Promise.all([
+    getLoginLockoutStatus(kv, `password:${clientIp}`),
+    getLoginLockoutStatus(
+      kv,
+      GLOBAL_PASSWORD_LOCKOUT_KEY,
+      undefined,
+      GLOBAL_PASSWORD_LOCKOUT_CONFIG,
+    ),
+  ]);
+  if (ipStatus.locked || globalStatus.locked) {
+    return {
+      locked: true,
+      retryAfterSeconds: Math.max(
+        ipStatus.retryAfterSeconds,
+        globalStatus.retryAfterSeconds,
+      ),
+    };
+  }
+  return { locked: false, retryAfterSeconds: 0 };
+}
+
+async function recordPasswordFailure(
+  kv: Env["KV"],
+  clientIp: string,
+): Promise<{ locked: boolean; retryAfterSeconds: number }> {
+  const [ipStatus, globalStatus] = await Promise.all([
+    recordFailedLoginAttempt(kv, `password:${clientIp}`),
+    recordFailedLoginAttempt(
+      kv,
+      GLOBAL_PASSWORD_LOCKOUT_KEY,
+      undefined,
+      GLOBAL_PASSWORD_LOCKOUT_CONFIG,
+    ),
+  ]);
+  if (ipStatus.locked || globalStatus.locked) {
+    return {
+      locked: true,
+      retryAfterSeconds: Math.max(
+        ipStatus.retryAfterSeconds,
+        globalStatus.retryAfterSeconds,
+      ),
+    };
+  }
+  return { locked: false, retryAfterSeconds: 0 };
+}
+
+async function clearPasswordLockout(
+  kv: Env["KV"],
+  clientIp: string,
+): Promise<void> {
+  await Promise.all([
+    clearLoginLockout(kv, `password:${clientIp}`),
+    clearLoginLockout(kv, GLOBAL_PASSWORD_LOCKOUT_KEY),
+  ]);
+}
+
 // パスワード認証
 auth.post("/login", async (c) => {
   const config = getAuthConfig(c.env);
@@ -189,9 +253,8 @@ auth.post("/login", async (c) => {
   }
 
   const clientIp = getClientIP(c);
-  const lockoutKey = `password:${clientIp}`;
 
-  const lockoutStatus = await getLoginLockoutStatus(c.env.KV, lockoutKey);
+  const lockoutStatus = await checkPasswordLockout(c.env.KV, clientIp);
   if (lockoutStatus.locked) {
     c.header("Retry-After", String(lockoutStatus.retryAfterSeconds));
     return c.json(lockoutErrorResponse(lockoutStatus.retryAfterSeconds), 429);
@@ -224,7 +287,7 @@ auth.post("/login", async (c) => {
   }
 
   if (!isValid) {
-    const failedStatus = await recordFailedLoginAttempt(c.env.KV, lockoutKey);
+    const failedStatus = await recordPasswordFailure(c.env.KV, clientIp);
     if (failedStatus.locked) {
       c.header("Retry-After", String(failedStatus.retryAfterSeconds));
       return c.json(lockoutErrorResponse(failedStatus.retryAfterSeconds), 429);
@@ -251,23 +314,37 @@ auth.post("/login", async (c) => {
     "password login rotation",
     { expectedActor: actorData },
   );
-  await clearLoginLockout(c.env.KV, lockoutKey);
+  await clearPasswordLockout(c.env.KV, clientIp);
 
   return c.json({ success: true });
 });
+
+function isJsonContentType(contentType: string | undefined): boolean {
+  if (!contentType) return false;
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
+}
 
 // Native password authentication. The credential is a host-owned session,
 // not the password itself and not a browser cookie, so Tauri/native clients can
 // call the same API safely from any app origin.
 auth.post("/mobile/login", async (c) => {
+  if (!isJsonContentType(c.req.header("Content-Type"))) {
+    return c.json(
+      {
+        error: "Content-Type must be application/json",
+        code: "UNSUPPORTED_MEDIA_TYPE",
+      },
+      415,
+    );
+  }
   const config = getAuthConfig(c.env);
   if (!config.passwordEnabled) {
     return c.json({ error: "Password auth not enabled" }, 400);
   }
 
   const clientIp = getClientIP(c);
-  const lockoutKey = `password:${clientIp}`;
-  const lockoutStatus = await getLoginLockoutStatus(c.env.KV, lockoutKey);
+  const lockoutStatus = await checkPasswordLockout(c.env.KV, clientIp);
   if (lockoutStatus.locked) {
     c.header("Retry-After", String(lockoutStatus.retryAfterSeconds));
     return c.json(lockoutErrorResponse(lockoutStatus.retryAfterSeconds), 429);
@@ -282,7 +359,7 @@ auth.post("/mobile/login", async (c) => {
     ? await verifyBootstrapOrPassword(password, c.env.AUTH_PASSWORD_HASH)
     : false;
   if (!isValid) {
-    const failedStatus = await recordFailedLoginAttempt(c.env.KV, lockoutKey);
+    const failedStatus = await recordPasswordFailure(c.env.KV, clientIp);
     if (failedStatus.locked) {
       c.header("Retry-After", String(failedStatus.retryAfterSeconds));
       return c.json(lockoutErrorResponse(failedStatus.retryAfterSeconds), 429);
@@ -301,7 +378,7 @@ auth.post("/mobile/login", async (c) => {
     "mobile password login rotation",
     { setCookie: false, expectedActor: actorData },
   );
-  await clearLoginLockout(c.env.KV, lockoutKey);
+  await clearPasswordLockout(c.env.KV, clientIp);
   return c.json(mobileSessionResponse(sessionId));
 });
 
@@ -309,6 +386,15 @@ auth.post("/mobile/login", async (c) => {
 // used by password login. This keeps product APIs independent from the
 // operator's token format and makes session revocation host-local.
 auth.post("/mobile/oidc", async (c) => {
+  if (!isJsonContentType(c.req.header("Content-Type"))) {
+    return c.json(
+      {
+        error: "Content-Type must be application/json",
+        code: "UNSUPPORTED_MEDIA_TYPE",
+      },
+      415,
+    );
+  }
   const provider = getProvider(c.env, "takos");
   if (!provider?.issuer || !provider.jwksUrl) {
     return c.json({ error: "OIDC auth not enabled" }, 400);
@@ -570,24 +656,39 @@ auth.get("/callback/:provider", async (c) => {
 auth.post("/logout", async (c) => {
   const sessionId = rawSessionCredential(c);
   if (sessionId) {
-    const actor = c.get("actor");
-    if (actor) {
+    const db = c.get("db");
+    let sessionKey: string | null = null;
+    let actorApId = c.get("actor")?.ap_id;
+    try {
+      sessionKey = await hashSessionIdForEnv(c.env, sessionId);
+      if (!actorApId) {
+        const existingSession = await db
+          .select({ memberId: sessions.memberId })
+          .from(sessions)
+          .where(eq(sessions.id, sessionKey))
+          .get();
+        actorApId = existingSession?.memberId;
+      }
+    } catch {
+      // Let deleteSessionSafely produce the canonical SessionRevocationError
+      // if hashing or storage is unavailable.
+    }
+    if (actorApId && sessionKey) {
       // Stop this session's browser push subscriptions now. Best effort:
       // delivery also refuses rows whose session no longer exists.
       try {
-        await deleteSessionWebPushers(
-          c.get("db"),
-          actor.ap_id,
-          await hashSessionIdForEnv(c.env, sessionId),
-        );
+        await deleteSessionWebPushers(db, actorApId, sessionKey);
       } catch {
         log.warn("Failed to remove the session's web push subscriptions", {
           event: "auth.logout.webpush_cleanup_failed",
         });
       }
     }
-    await deleteSessionSafely(c.get("db"), c.env, sessionId, "logout");
+    await deleteSessionSafely(db, c.env, sessionId, "logout");
     deleteCookie(c, "session");
+    if (actorApId && sessionKey) {
+      await revokeRealtimeSessionBestEffort(c.env, actorApId, sessionKey);
+    }
   }
   return c.json({ success: true });
 });

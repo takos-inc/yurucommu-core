@@ -5,7 +5,12 @@ import {
   type D1Statement,
   type Database,
 } from "../../db/index.ts";
+import { canonicalizeActivityPubActorId } from "./activitypub-actor-identity.ts";
 import { activityPubActorIdentityMatchesSql } from "./activitypub-actor-identity-sql.ts";
+
+function canonicalBanActorId(actorApId: string): string {
+  return canonicalizeActivityPubActorId(actorApId) ?? actorApId;
+}
 
 /**
  * Record a durable ban so a removed member cannot immediately re-join an OPEN
@@ -16,13 +21,14 @@ export async function banMember(
   communityApIdVal: string,
   bannedApId: string,
 ): Promise<void> {
+  const lookupApId = canonicalBanActorId(bannedApId);
   const retainedBans = activityPubActorIdentityMatchesSql(
     sql`
       SELECT ${communityBans.bannedApId}
       FROM ${communityBans}
       WHERE ${communityBans.communityApId} = ${communityApIdVal}
     `,
-    bannedApId,
+    lookupApId,
   );
   await db
     .insert(communityBans)
@@ -59,13 +65,14 @@ export function prepareUnbanMemberStatement(
   communityApIdVal: string,
   bannedApId: string,
 ): D1Statement {
+  const lookupApId = canonicalBanActorId(bannedApId);
   const retainedBans = activityPubActorIdentityMatchesSql(
     sql`
       SELECT ${communityBans.bannedApId}
       FROM ${communityBans}
       WHERE ${communityBans.communityApId} = ${communityApIdVal}
     `,
-    bannedApId,
+    lookupApId,
   );
   return db
     .delete(communityBans)
@@ -83,6 +90,7 @@ export async function isMemberBanned(
   communityApIdVal: string,
   actorApId: string,
 ): Promise<boolean> {
+  const lookupApId = canonicalBanActorId(actorApId);
   const row = await db
     .select({ bannedApId: communityBans.bannedApId })
     .from(communityBans)
@@ -101,7 +109,7 @@ export async function isMemberBanned(
       FROM ${communityBans}
       WHERE ${communityBans.communityApId} = ${communityApIdVal}
     `,
-    actorApId,
+    lookupApId,
   );
   const retained = await db
     .select({ bannedApId: communityBans.bannedApId })

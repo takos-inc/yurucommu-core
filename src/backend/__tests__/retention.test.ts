@@ -8,9 +8,24 @@ import worker, {
   runYurucommuRetention,
   YurucommuRetentionError,
 } from "../public.ts";
-import { deliveryFanouts, mediaBlobDeletionJobs } from "../../db/index.ts";
+import {
+  accountDeletions,
+  accountDeletionTargets,
+  activities,
+  actors,
+  communities,
+  deliveryFanouts,
+  deliveryQueue,
+  follows,
+  mediaBlobDeletionJobs,
+} from "../../db/index.ts";
 import { persistDeliveryFanoutJob } from "../lib/delivery/fanout-outbox.ts";
+import { eq } from "drizzle-orm";
 import type { DeliveryQueueMessageV1 } from "../lib/delivery/types.ts";
+import {
+  CANONICAL_ORIGIN_KV_KEY,
+  resetObservedPublicOrigin,
+} from "../runtime/public-origin.ts";
 import type { IQueueProducer } from "../runtime/queue.ts";
 import type { Env } from "../types.ts";
 import { createTestDb } from "./helpers/d1-semantics.ts";
@@ -134,4 +149,139 @@ test("scheduled accepts the materialized runtime used by product wrappers", asyn
       {} as ExecutionContext,
     ),
   ).resolves.toBeUndefined();
+});
+
+test("scheduled retention resolves KV-pinned public origin for abandoned account deletions and fails closed when unpinned", async () => {
+  const pinnedOrigin = "https://pinned-retention.test";
+  const seedAbandonedDeletion = async () => {
+    const { db } = await createTestDb();
+    const ownerApId = `${pinnedOrigin}/ap/users/owner`;
+    const followerApId = `${pinnedOrigin}/ap/users/localfan`;
+    const communityApId = `${pinnedOrigin}/ap/groups/sole`;
+    await db.insert(actors).values([
+      {
+        apId: ownerApId,
+        type: "Person",
+        preferredUsername: "owner",
+        name: "Owner",
+        inbox: `${ownerApId}/inbox`,
+        outbox: `${ownerApId}/outbox`,
+        followersUrl: `${ownerApId}/followers`,
+        followingUrl: `${ownerApId}/following`,
+        publicKeyPem: "owner-pub",
+        privateKeyPem: "owner-priv",
+        takosUserId: "local:owner",
+        role: "owner",
+      },
+      {
+        apId: followerApId,
+        type: "Person",
+        preferredUsername: "localfan",
+        name: "Local Fan",
+        inbox: `${followerApId}/inbox`,
+        outbox: `${followerApId}/outbox`,
+        followersUrl: `${followerApId}/followers`,
+        followingUrl: `${followerApId}/following`,
+        publicKeyPem: "fan-pub",
+        privateKeyPem: "fan-priv",
+        takosUserId: "local:localfan",
+        role: "member",
+      },
+    ]);
+    await db.insert(follows).values({
+      followerApId,
+      followingApId: ownerApId,
+      status: "accepted",
+    });
+    await db.insert(communities).values({
+      apId: communityApId,
+      preferredUsername: "sole",
+      name: "Sole Owned",
+      inbox: `${communityApId}/inbox`,
+      outbox: `${communityApId}/outbox`,
+      followersUrl: `${communityApId}/followers`,
+      visibility: "public",
+      publicKeyPem: "comm-pub",
+      privateKeyPem: "comm-priv",
+      createdBy: ownerApId,
+    });
+    await db.insert(accountDeletions).values({
+      id: "abandoned-op-1",
+      rootActorApId: ownerApId,
+      rootPublicKeyPem: "owner-pub",
+      workerToken: "expired-lease",
+      leaseExpiresAt: "2020-01-01T00:00:00.000Z",
+    });
+    await db.insert(accountDeletionTargets).values({
+      actorApId: ownerApId,
+      operationId: "abandoned-op-1",
+      publicKeyPem: "owner-pub",
+      followersUrl: `${ownerApId}/followers`,
+      deleteActivityApId: `${pinnedOrigin}/ap/activities/delete-owner`,
+      cascadeComplete: false,
+    });
+    return { db, ownerApId };
+  };
+
+  // Unpinned KV with unset APP_URL must fail closed instead of minting undefined/ap/activities/...
+  resetObservedPublicOrigin();
+  try {
+    {
+      const { db } = await seedAbandonedDeletion();
+      const emptyKv = {
+        async get() {
+          return null;
+        },
+        async put() {},
+        async delete() {},
+      };
+      await expect(
+        worker.scheduled(
+          {} as ScheduledController,
+          { DB_INSTANCE: db, KV: emptyKv } as unknown as Env,
+          {} as ExecutionContext,
+        ),
+      ).rejects.toThrow(/public origin/i);
+      const badActivities = await db.select().from(activities);
+      expect(badActivities.some((a) => a.apId.includes("undefined"))).toBe(
+        false,
+      );
+    }
+
+    // KV-pinned public origin with unset APP_URL resolves APP_URL cleanly:
+    // community retirement activity uses pinnedOrigin (never undefined), and
+    // local followers are NOT misclassified as remote federation endpoints.
+    {
+      const { db, ownerApId } = await seedAbandonedDeletion();
+      const pinnedKv = {
+        async get(key: string) {
+          return key === CANONICAL_ORIGIN_KV_KEY ? pinnedOrigin : null;
+        },
+        async put() {},
+        async delete() {},
+      };
+      await worker.scheduled(
+        {} as ScheduledController,
+        { DB_INSTANCE: db, KV: pinnedKv } as unknown as Env,
+        {} as ExecutionContext,
+      );
+      const ownerRow = await db
+        .select({ deletedAt: actors.deletedAt })
+        .from(actors)
+        .where(eq(actors.apId, ownerApId))
+        .get();
+      expect(ownerRow?.deletedAt).toBeTruthy();
+      const allActivities = await db.select().from(activities);
+      expect(allActivities.length).toBeGreaterThan(0);
+      for (const act of allActivities) {
+        expect(act.apId.startsWith(`${pinnedOrigin}/ap/activities/`)).toBe(
+          true,
+        );
+        expect(act.apId).not.toContain("undefined");
+      }
+      expect(await db.select().from(deliveryQueue)).toHaveLength(0);
+    }
+  } finally {
+    resetObservedPublicOrigin();
+  }
 });

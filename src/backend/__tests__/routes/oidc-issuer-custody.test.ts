@@ -5,7 +5,7 @@ import { createTestDb, readMigration } from "../helpers/d1-semantics.ts";
 
 const primary = "https://login.example.test";
 const changed = "https://elsewhere.example.test";
-const migration = "0042_takosumi_oidc_issuer.sql";
+const migration = "0043_takosumi_oidc_issuer.sql";
 
 test("a concurrent first login cannot bind two OIDC namespaces", async () => {
   const { db, client } = await createTestDb();
@@ -28,7 +28,7 @@ test("a concurrent first login cannot bind two OIDC namespaces", async () => {
   }
 });
 
-test("0042 never derives an issuer from a pre-existing Takosumi subject", async () => {
+test("0043 never derives an issuer from a pre-existing Takosumi subject", async () => {
   const { db, client } = await createTestDb({
     through: "0041_call_sessions_actor_scope.sql",
   });

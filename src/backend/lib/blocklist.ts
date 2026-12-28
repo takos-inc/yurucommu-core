@@ -17,7 +17,10 @@ import { eq, inArray, sql, type SQL } from "drizzle-orm";
 
 import type { Database } from "../../db/index.ts";
 import { blockedActors, blockedDomains, runBatch } from "../../db/index.ts";
-import { normalizeActivityPubActorId } from "./activitypub-actor-identity.ts";
+import {
+  canonicalizeActivityPubActorId,
+  normalizeActivityPubActorId,
+} from "./activitypub-actor-identity.ts";
 import {
   activityPubActorIdentityMatchesSql,
   activityPubActorIdentitySetSql,
@@ -46,9 +49,10 @@ function retainedBlockedActorIdsSql() {
 }
 
 function retainedBlockedActorMatchesSql(actorApId: string) {
+  const canonical = canonicalizeActivityPubActorId(actorApId) ?? actorApId;
   return activityPubActorIdentityMatchesSql(
     retainedBlockedActorIdsSql(),
-    actorApId,
+    canonical,
   );
 }
 

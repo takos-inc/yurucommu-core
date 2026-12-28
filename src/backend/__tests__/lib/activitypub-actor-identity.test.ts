@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import {
+  canonicalizeActivityPubActorId,
   isSameActivityPubActor,
+  isSqlCompatibleActivityPubActorId,
   normalizeActivityPubActorId,
 } from "../../lib/activitypub-actor-identity.ts";
 import { isActorMismatch } from "../../routes/activitypub/inbox.ts";
@@ -84,4 +86,39 @@ test("persisted normalization outputs retain their legacy byte representation", 
       "HTTPS://IDENTITY.example.test:443/actors/member/#key",
     ),
   ).toBe("https://identity.example.test/actors/member");
+});
+
+test("canonicalizeActivityPubActorId preserves query trailing slashes and detects SQL path-normalization mismatches", () => {
+  expect(canonicalizeActivityPubActorId(actor + "/")).toBe(actor + "/");
+  expect(
+    canonicalizeActivityPubActorId(
+      "HTTPS://IDENTITY.example.test:443/actors/member/#key",
+    ),
+  ).toBe("https://identity.example.test/actors/member");
+  expect(
+    canonicalizeActivityPubActorId("https://peer.example/users/./mallory"),
+  ).toBe("https://peer.example/users/mallory");
+
+  // Legitimate spellings match SQL normalization.
+  for (const valid of [
+    "https://peer.example/users/alice",
+    "https://PEER.EXAMPLE:443/users/alice/",
+    "http://peer.example:80/users/alice",
+    "https://peer.example/actors/member?view=one/",
+  ]) {
+    expect(isSqlCompatibleActivityPubActorId(valid)).toBe(true);
+  }
+
+  // Non-canonical spellings where WHATWG URL normalization diverges from SQL
+  // text splitting must be rejected.
+  for (const bypass of [
+    "https://peer.example/users/./mallory",
+    "https://peer.example/users/../users/mallory",
+    "https://peer.example/users/mallory?",
+    "https://peer.example/users\\mallory",
+    "https://peer.example:0443/users/mallory",
+    "http://peer.example:0080/users/mallory",
+  ]) {
+    expect(isSqlCompatibleActivityPubActorId(bypass)).toBe(false);
+  }
 });

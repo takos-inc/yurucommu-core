@@ -20,6 +20,73 @@ export function normalizeActivityPubActorId(value: string): string | null {
 }
 
 /**
+ * Canonicalize an HTTP(S) ActivityPub actor URL to WHATWG URL form while
+ * preserving any trailing `/` inside a non-empty query string. Resolves scheme
+ * and host case, default ports (including zero-padded spellings like `:0443`),
+ * path dot-segments, backslashes, empty `?`, `#fragment`, and a single
+ * trailing path `/` when no query is present.
+ */
+export function canonicalizeActivityPubActorId(value: string): string | null {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    url.hash = "";
+    let pathname = url.pathname;
+    if (!url.search && pathname.endsWith("/")) {
+      pathname = pathname.slice(0, -1);
+    }
+    return `${url.protocol}//${url.host}${pathname}${url.search}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when `value` is an HTTP(S) URL whose SQL-normalized form (folding only
+ * scheme/host case, literal `:443`/`:80`, `#fragment`, and a single trailing
+ * path `/`) equals its WHATWG canonical URL. Rejects path dot-segments,
+ * backslashes, trailing empty `?`, and non-standard default port spellings
+ * such as `:0443` that would otherwise diverge between JS and SQL matchers.
+ */
+export function isSqlCompatibleActivityPubActorId(value: string): boolean {
+  const canonical = canonicalizeActivityPubActorId(value);
+  if (!canonical) return false;
+  let cleaned = value;
+  const hashIdx = cleaned.indexOf("#");
+  if (hashIdx >= 0) cleaned = cleaned.slice(0, hashIdx);
+  if (cleaned.endsWith("/") && !cleaned.includes("?")) {
+    cleaned = cleaned.slice(0, -1);
+  }
+  const sep = cleaned.indexOf("://");
+  if (sep <= 0) return false;
+  const scheme = cleaned.slice(0, sep).toLowerCase();
+  if (scheme !== "http" && scheme !== "https") return false;
+  const tail = cleaned.slice(sep + 3);
+  const slashIdx = tail.indexOf("/");
+  const queryIdx = tail.indexOf("?");
+  let boundary = -1;
+  if (slashIdx === -1) boundary = queryIdx;
+  else if (queryIdx === -1) boundary = slashIdx;
+  else boundary = Math.min(slashIdx, queryIdx);
+  let authority = (
+    boundary === -1 ? tail : tail.slice(0, boundary)
+  ).toLowerCase();
+  if (authority.length === 0 || authority.includes("@")) return false;
+  if (scheme === "https" && authority.endsWith(":443")) {
+    authority = authority.slice(0, -4);
+  } else if (scheme === "http" && authority.endsWith(":80")) {
+    authority = authority.slice(0, -3);
+  }
+  const pathQuery =
+    boundary === -1
+      ? ""
+      : tail[boundary] === "?"
+        ? `/${tail.slice(boundary)}`
+        : tail.slice(boundary);
+  return `${scheme}://${authority}${pathQuery}` === canonical;
+}
+
+/**
  * Compare two actor IRIs using exactly the equivalence accepted when binding
  * an Activity actor to its verified HTTP-signature key owner.
  */

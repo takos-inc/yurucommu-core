@@ -4,6 +4,7 @@ import {
   communityMembers,
   type Database,
 } from "../../db/index.ts";
+import { isMemberBanned } from "./community-bans.ts";
 
 export type CommunityTarget = {
   apId: string;
@@ -52,6 +53,16 @@ export async function checkCommunityPostPermission(
 
   if (!community) {
     return { allowed: false, error: "Community not found", status: 404 };
+  }
+
+  // Enforce durable community bans across all visibility and post_policy modes
+  // (including public communities with post_policy="anyone").
+  if (await isMemberBanned(db, community.apId, actorApId)) {
+    return {
+      allowed: false,
+      error: "You have been removed from this community",
+      status: 403,
+    };
   }
 
   const membership = await db

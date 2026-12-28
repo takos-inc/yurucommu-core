@@ -16,7 +16,23 @@ SQL migrations for the yurucommu social engine. Deployable product repos
 
 ## Naming convention
 
-### Migration 0042 and Takosumi sign-in
+Migration 0042 scopes `objects` media-reference triggers to local objects
+(`is_local = 1`) and removes existing remote-object (`is_local = 0`) rows from
+`media_staged_references` and `media_staged_ambiguity`, so inbound federated
+objects cannot pin local R2 blobs or block local media/account deletion. Apply
+before serving the corresponding engine with old writers closed; preserve state
+and repair forward rather than downgrading triggers.
+
+### Migration 0043 and Takosumi sign-in
+
+The earlier, unpublished candidate named `0042_takosumi_oidc_issuer.sql`
+used the same SQL bytes. The released `v4.3.0` package ends at 0041. Keep
+`0042_scoped_media_staged_references.sql` unchanged and apply 0043 for the
+issuer table. Since `yurucommu_migrations` records file names without
+checksums, inspect each target ledger and schema before activation. A database
+that applied the candidate 0042 must still receive the distinct media 0042;
+0043's `CREATE TABLE IF NOT EXISTS` leaves its existing issuer row intact.
+Do not infer a previously used issuer from the presence of the table.
 
 Web sign-in and the mobile token exchange verify the ID token and check
 the database's single Takosumi issuer before resolving an actor. The

@@ -10,6 +10,21 @@ import {
   parseRealtimeClientFrame,
 } from "../../../packages/api/src/types/realtime.ts";
 
+export interface RealtimeSocketSession {
+  readonly sessionKey: string;
+  readonly expiresAtMs: number;
+}
+
+export interface RealtimeTicketConsumeResult {
+  readonly valid: boolean;
+  readonly session?: RealtimeSocketSession;
+}
+
+export interface RealtimeTicketRevokeOptions {
+  readonly sessionKey?: string;
+  readonly all?: boolean;
+}
+
 /** Internal app ports; neither adapter exposes its provider state to the engine. */
 export interface RealtimeSocket {
   send(data: string): void | Promise<void>;
@@ -19,14 +34,47 @@ export interface RealtimeRepository {
   currentSeq(): Promise<number>;
   appendEvent(event: RealtimeEvent, retain: number): Promise<void>;
   eventAt(seq: number): Promise<RealtimeEvent | undefined>;
-  mintTicket(): Promise<string>;
-  consumeTicket(ticket: string): Promise<boolean>;
+  mintTicket(session?: RealtimeSocketSession): Promise<string>;
+  consumeTicket(ticket: string): Promise<RealtimeTicketConsumeResult>;
+  revokeTickets(options: RealtimeTicketRevokeOptions): Promise<number>;
+  clearEvents?(): Promise<void>;
 }
 export interface RealtimeTransport {
-  accept(request: Request): Promise<Response>;
+  accept(request: Request, session?: RealtimeSocketSession): Promise<Response>;
   list(): readonly RealtimeSocket[] | Promise<readonly RealtimeSocket[]>;
+  getSession?(
+    ws: RealtimeSocket,
+  ): RealtimeSocketSession | null | Promise<RealtimeSocketSession | null>;
+  onSocketClosed?(ws: RealtimeSocket): void | Promise<void>;
 }
 const EVENT_BUFFER_SIZE = 200;
+const MAX_SESSION_KEY_LENGTH = 256;
+
+function parseSessionBinding(
+  sessionKey: unknown,
+  expiresAt: unknown,
+): RealtimeSocketSession | null | "invalid" {
+  const keyAbsent =
+    sessionKey === undefined || sessionKey === null || sessionKey === "";
+  const expAbsent =
+    expiresAt === undefined || expiresAt === null || expiresAt === "";
+  if (keyAbsent && expAbsent) return null;
+  if (
+    typeof sessionKey !== "string" ||
+    sessionKey.length === 0 ||
+    sessionKey.length > MAX_SESSION_KEY_LENGTH
+  ) {
+    return "invalid";
+  }
+  const expiresAtMs =
+    typeof expiresAt === "number"
+      ? expiresAt
+      : typeof expiresAt === "string"
+        ? Date.parse(expiresAt)
+        : Number.NaN;
+  if (!Number.isFinite(expiresAtMs)) return "invalid";
+  return { sessionKey, expiresAtMs };
+}
 
 /** Read at most the event budget; Content-Length is only an early-reject hint. */
 async function readEventBody(request: Request): Promise<string | Response> {
@@ -85,6 +133,8 @@ export class RealtimeStream {
         return this.handleEmit(request);
       case "/_ticket":
         return this.handleMintTicket(request);
+      case "/_revoke":
+        return this.handleRevoke(request);
       case "/_state":
         return this.handleState();
       default:
@@ -99,12 +149,98 @@ export class RealtimeStream {
     if (request.method !== "POST") {
       return new Response("method not allowed", { status: 405 });
     }
-    const ticket = await this.repository.mintTicket();
+    let session: RealtimeSocketSession | undefined;
+    const rawBody = await request.text();
+    if (rawBody.trim().length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        return new Response("bad json", { status: 400 });
+      }
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
+        return new Response("bad ticket request", { status: 400 });
+      }
+      const record = parsed as Record<string, unknown>;
+      const binding = parseSessionBinding(
+        record.sessionKey,
+        record.sessionExpiresAt,
+      );
+      if (binding === "invalid") {
+        return new Response("invalid session binding", { status: 400 });
+      }
+      if (binding) {
+        if (binding.expiresAtMs <= Date.now()) {
+          return new Response("session expired", { status: 401 });
+        }
+        session = binding;
+      }
+    }
+    const ticket = await this.repository.mintTicket(session);
     return Response.json({ ticket });
   }
 
-  private async consumeTicket(ticket: string): Promise<boolean> {
-    return this.repository.consumeTicket(ticket);
+  private async handleRevoke(request: Request): Promise<Response> {
+    if (request.method !== "POST") {
+      return new Response("method not allowed", { status: 405 });
+    }
+    let parsed: unknown;
+    try {
+      parsed = await request.json();
+    } catch {
+      return new Response("bad json", { status: 400 });
+    }
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      return new Response("bad revoke", { status: 400 });
+    }
+    const record = parsed as Record<string, unknown>;
+    const all = record.all === true;
+    const sessionKey =
+      typeof record.sessionKey === "string" && record.sessionKey.length > 0
+        ? record.sessionKey
+        : undefined;
+    if (!all && !sessionKey) {
+      return new Response("bad revoke", { status: 400 });
+    }
+
+    const revokedTickets = await this.repository.revokeTickets({
+      sessionKey,
+      all,
+    });
+    const now = Date.now();
+    let closedSockets = 0;
+    for (const ws of await this.transport.list()) {
+      const session = (await this.transport.getSession?.(ws)) ?? null;
+      const expired = session !== null && session.expiresAtMs <= now;
+      const matchesSession =
+        sessionKey !== undefined &&
+        session !== null &&
+        session.sessionKey === sessionKey;
+      if (all || matchesSession || expired) {
+        const reason = all
+          ? "account_revoked"
+          : matchesSession
+            ? "session_revoked"
+            : "session_expired";
+        await this.closeSocket(ws, 4001, reason);
+        closedSockets += 1;
+      }
+    }
+    if (all) {
+      await this.repository.clearEvents?.();
+    }
+    return Response.json({
+      revoked_tickets: revokedTickets,
+      closed_sockets: closedSockets,
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -117,16 +253,39 @@ export class RealtimeStream {
     // The trusted worker route authenticated the session (auth=session) or
     // forwards a ticket this per-user stream minted; consume it durably.
     const authMode = request.headers.get("X-Realtime-Auth");
+    let session: RealtimeSocketSession | undefined;
     if (authMode === "ticket") {
       const ticket = request.headers.get("X-Realtime-Ticket") ?? "";
-      if (!ticket || !(await this.consumeTicket(ticket))) {
+      if (!ticket) {
         return new Response("invalid ticket", { status: 401 });
       }
-    } else if (authMode !== "session") {
+      const consumed = await this.repository.consumeTicket(ticket);
+      if (!consumed.valid) {
+        return new Response("invalid ticket", { status: 401 });
+      }
+      if (consumed.session && consumed.session.expiresAtMs <= Date.now()) {
+        return new Response("session expired", { status: 401 });
+      }
+      session = consumed.session;
+    } else if (authMode === "session") {
+      const binding = parseSessionBinding(
+        request.headers.get("X-Realtime-Session-Key"),
+        request.headers.get("X-Realtime-Session-Expires-At"),
+      );
+      if (binding === "invalid") {
+        return new Response("invalid session", { status: 401 });
+      }
+      if (binding) {
+        if (binding.expiresAtMs <= Date.now()) {
+          return new Response("session expired", { status: 401 });
+        }
+        session = binding;
+      }
+    } else {
       return new Response("unauthorized", { status: 401 });
     }
 
-    return this.transport.accept(request);
+    return this.transport.accept(request, session);
   }
 
   // -------------------------------------------------------------------------
@@ -154,17 +313,27 @@ export class RealtimeStream {
       data: body.data,
     };
     await this.repository.appendEvent(event, EVENT_BUFFER_SIZE);
-    await this.broadcast({ t: "event", event });
+    const activeSockets = await this.broadcast({ t: "event", event });
     return Response.json({
       id: seq,
-      sockets: (await this.transport.list()).length,
+      sockets: activeSockets,
     });
   }
 
   private async handleState(): Promise<Response> {
+    const now = Date.now();
+    let activeSockets = 0;
+    for (const ws of await this.transport.list()) {
+      const session = (await this.transport.getSession?.(ws)) ?? null;
+      if (session !== null && session.expiresAtMs <= now) {
+        await this.closeSocket(ws, 4001, "session_expired");
+        continue;
+      }
+      activeSockets += 1;
+    }
     return Response.json({
       seq: await this.repository.currentSeq(),
-      sockets: (await this.transport.list()).length,
+      sockets: activeSockets,
     });
   }
 
@@ -185,6 +354,11 @@ export class RealtimeStream {
     }
     const frame = parseRealtimeClientFrame(parsed);
     if (!frame) return;
+
+    if (await this.isSocketExpired(ws)) {
+      await this.closeSocket(ws, 4001, "session_expired");
+      return;
+    }
 
     switch (frame.t) {
       case "ping":
@@ -213,18 +387,47 @@ export class RealtimeStream {
   }
 
   async socketClose(ws: RealtimeSocket): Promise<void> {
-    try {
-      await ws.close();
-    } catch {
-      // already closing
-    }
+    await this.closeSocket(ws);
   }
 
   // -------------------------------------------------------------------------
   // Internals
   // -------------------------------------------------------------------------
-  private async broadcast(frame: RealtimeServerFrame): Promise<void> {
-    for (const ws of await this.transport.list()) await this.send(ws, frame);
+  private async isSocketExpired(ws: RealtimeSocket): Promise<boolean> {
+    const session = (await this.transport.getSession?.(ws)) ?? null;
+    return session !== null && session.expiresAtMs <= Date.now();
+  }
+
+  private async closeSocket(
+    ws: RealtimeSocket,
+    code?: number,
+    reason?: string,
+  ): Promise<void> {
+    try {
+      await ws.close(code, reason);
+    } catch {
+      // already closing
+    }
+    try {
+      await this.transport.onSocketClosed?.(ws);
+    } catch {
+      // best-effort state cleanup
+    }
+  }
+
+  private async broadcast(frame: RealtimeServerFrame): Promise<number> {
+    const now = Date.now();
+    let active = 0;
+    for (const ws of await this.transport.list()) {
+      const session = (await this.transport.getSession?.(ws)) ?? null;
+      if (session !== null && session.expiresAtMs <= now) {
+        await this.closeSocket(ws, 4001, "session_expired");
+        continue;
+      }
+      await this.send(ws, frame);
+      active += 1;
+    }
+    return active;
   }
 
   private async send(

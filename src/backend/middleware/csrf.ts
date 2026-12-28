@@ -69,14 +69,37 @@ function isBearerApiRequest(
   return !c.req.header("Cookie");
 }
 
+function isJsonContentType(contentType: string | undefined): boolean {
+  if (!contentType) return false;
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
 function isCookieLessNativeAuthRequest(
   c: Context<{ Bindings: Env; Variables: Variables }>,
 ) {
-  return (
-    !c.req.header("Cookie") &&
-    (c.req.path === "/api/auth/mobile/login" ||
-      c.req.path === "/api/auth/mobile/oidc")
-  );
+  if (
+    c.req.header("Cookie") ||
+    (c.req.path !== "/api/auth/mobile/login" &&
+      c.req.path !== "/api/auth/mobile/oidc")
+  ) {
+    return false;
+  }
+  // Require strict application/json so browser simple/no-cors requests
+  // (text/plain, form-urlencoded, multipart/form-data) cannot bypass CSRF.
+  if (!isJsonContentType(c.req.header("Content-Type"))) {
+    return false;
+  }
+  // Reject explicit cross-site fetch metadata and always validate browser
+  // Origin/Referer headers when present; only headerless native clients skip
+  // the missing-Origin check.
+  if (c.req.header("Sec-Fetch-Site")?.trim().toLowerCase() === "cross-site") {
+    return false;
+  }
+  if (c.req.header("Origin") || c.req.header("Referer")) {
+    return false;
+  }
+  return true;
 }
 
 /**

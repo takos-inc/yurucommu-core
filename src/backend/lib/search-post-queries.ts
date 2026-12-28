@@ -54,6 +54,7 @@ function publicSearchableWhere(...extra: Parameters<typeof and>) {
     eq(objects.type, "Note"),
     eq(objects.visibility, "public"),
     eq(objects.audienceJson, "[]"),
+    isNull(objects.communityApId),
     // Exclude soft-deleted/tombstoned objects, matching the takos-tools search
     // path (which already filters isNull(deletedAt)). Objects are hard-deleted
     // today so this is currently a no-op, but it keeps the two search surfaces

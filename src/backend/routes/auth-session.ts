@@ -16,6 +16,7 @@ import {
   SessionRevocationError,
 } from "../lib/errors.ts";
 import { logger } from "../lib/logger.ts";
+import { revokeRealtimeSessionBestEffort } from "../runtime/realtime-hub.ts";
 import type { Env } from "../types.ts";
 import type { HonoContext, OAuthTokens } from "./auth-helpers.ts";
 
@@ -123,8 +124,31 @@ export async function rotateSession(
   // Invalidate existing session
   const existingSessionId = getCookie(c, "session");
   if (existingSessionId) {
+    let revokedSessionKey: string | null = null;
+    let revokedActorApId: string | undefined =
+      c.get("actor")?.ap_id ?? options.expectedSourceActor?.apId;
+    try {
+      revokedSessionKey = await hashSessionIdForEnv(c.env, existingSessionId);
+      if (!revokedActorApId) {
+        const existingRow = await rotationDb
+          .select({ memberId: sessions.memberId })
+          .from(sessions)
+          .where(eq(sessions.id, revokedSessionKey))
+          .get();
+        revokedActorApId = existingRow?.memberId;
+      }
+    } catch {
+      // Let deleteSessionSafely surface SessionRevocationError if broken.
+    }
     await deleteSessionSafely(db, c.env, existingSessionId, rotationContext);
     deleteCookie(c, "session");
+    if (revokedSessionKey && revokedActorApId) {
+      await revokeRealtimeSessionBestEffort(
+        c.env,
+        revokedActorApId,
+        revokedSessionKey,
+      );
+    }
   }
 
   // Create new session with encrypted tokens.

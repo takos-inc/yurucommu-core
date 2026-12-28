@@ -22,10 +22,10 @@ const REFERENCE_BACKFILL_PAGE = 10;
 export async function backfillStagedMediaReferences(
   db: Database,
 ): Promise<void> {
-  for (const [kind, table, payload] of [
-    ["object", "objects", "attachments_json"],
-    ["actor", "actors", "json_array(icon_url,header_url)"],
-    ["community", "communities", "json_array(icon_url)"],
+  for (const [kind, table, payload, extraFilter] of [
+    ["object", "objects", "attachments_json", "AND is_local = 1"],
+    ["actor", "actors", "json_array(icon_url,header_url)", ""],
+    ["community", "communities", "json_array(icon_url)", ""],
   ] as const) {
     const journal = await db.get<{ complete: number }>(sql`SELECT complete
       FROM media_staged_backfill WHERE source_kind=${kind}`);
@@ -34,12 +34,14 @@ export async function backfillStagedMediaReferences(
     // Only constants from the three owning source families enter raw SQL.
     const source = sql.raw(table);
     const value = sql.raw(payload);
+    const filter = sql.raw(extraFilter);
     await runBatch(db, [
       db.insert(mediaStagedSourceInputs)
         .select(sql`SELECT ${kind},ap_id,coalesce(${value},'[]'),1,1 FROM ${source}
         WHERE ap_id>=coalesce((SELECT cursor FROM media_staged_backfill WHERE source_kind=${kind}),'')
           AND ((SELECT cursor FROM media_staged_backfill WHERE source_kind=${kind}) IS NULL
           OR ap_id>(SELECT cursor FROM media_staged_backfill WHERE source_kind=${kind}))
+          ${filter}
         ORDER BY ap_id LIMIT ${REFERENCE_BACKFILL_PAGE}`),
       db
         .update(mediaStagedBackfill)
@@ -48,6 +50,7 @@ export async function backfillStagedMediaReferences(
         SELECT max(ap_id) FROM (
           SELECT ap_id FROM ${source} WHERE ap_id>=coalesce(media_staged_backfill.cursor,'')
             AND (media_staged_backfill.cursor IS NULL OR ap_id>media_staged_backfill.cursor)
+            ${filter}
           ORDER BY ap_id LIMIT ${REFERENCE_BACKFILL_PAGE}
         )
       ),cursor)`,
@@ -57,6 +60,7 @@ export async function backfillStagedMediaReferences(
         source_kind=${kind} AND NOT EXISTS (
           SELECT 1 FROM ${source} WHERE ap_id>=coalesce(media_staged_backfill.cursor,'')
             AND (media_staged_backfill.cursor IS NULL OR ap_id>media_staged_backfill.cursor)
+            ${filter}
         )`),
     ]);
   }

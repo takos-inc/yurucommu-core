@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
+  computeTarballIntegrity,
   packageReleaseDecision,
   publishPreparedPackage,
   publishedPackageIntegrity,
+  stripPublishCredentials,
   verifyPublishedIntegrity,
 } from "./publish-package-resumable.mjs";
 
@@ -31,6 +36,7 @@ describe("resumable package release", () => {
           packageRoot: process.cwd(),
         },
         {
+          readLocalTarballIntegrity: async () => "sha512-local",
           publishedPackageIntegrity: async () => undefined,
           runCommand: (_command, args) => {
             calls.push(args);
@@ -63,6 +69,7 @@ describe("resumable package release", () => {
         packageRoot: process.cwd(),
       },
       {
+        readLocalTarballIntegrity: async () => "sha512-local",
         publishedPackageIntegrity: async () => {
           reads += 1;
           if (reads === 1) return undefined;
@@ -114,6 +121,7 @@ describe("resumable package release", () => {
     let mutations = 0;
     let verifications = 0;
     const commands = {
+      readLocalTarballIntegrity: async () => "sha512-local",
       runCommand: () => {
         mutations += 1;
         return { status: 0, stdout: "published", stderr: "" };
@@ -161,6 +169,7 @@ describe("resumable package release", () => {
           packageRoot: process.cwd(),
         },
         {
+          readLocalTarballIntegrity: async () => "sha512-local",
           publishedPackageIntegrity: async () => {
             reads += 1;
             return reads === 1 ? undefined : racedIntegrity;
@@ -212,6 +221,8 @@ describe("resumable package release", () => {
     let firstAttempt = true;
     let apiReads = 0;
     const dependencies = {
+      readLocalTarballIntegrity: async (tarballPath: string) =>
+        tarballPath === core.tarballPath ? core.integrity : api.integrity,
       publishedPackageIntegrity: async (name: string) => {
         if (name === api.packageName && firstAttempt) {
           apiReads += 1;
@@ -359,6 +370,7 @@ describe("resumable package release", () => {
           packageRoot: process.cwd(),
         },
         {
+          readLocalTarballIntegrity: async () => "sha512-local",
           publishedPackageIntegrity: async () => undefined,
           runCommand: (_command, args) => {
             mutations += 1;
@@ -389,5 +401,74 @@ describe("resumable package release", () => {
 
     expect(mutations).toBe(1);
     expect(reads).toBe(2);
+  });
+
+  test("strips GitHub OIDC, CI, and npm publish credentials from verification subprocess environments", () => {
+    const cleaned = stripPublishCredentials({
+      PATH: "/usr/bin",
+      TMPDIR: "/tmp/safe",
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.example/token",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "secret-oidc-token",
+      ACTIONS_RUNTIME_TOKEN: "secret-runtime-token",
+      ACTIONS_RUNTIME_URL: "https://runtime.example",
+      ACTIONS_CACHE_URL: "https://cache.example",
+      GITHUB_TOKEN: "ghs_secret",
+      GH_TOKEN: "ghp_secret",
+      NPM_TOKEN: "npm_secret",
+      NODE_AUTH_TOKEN: "node_secret",
+      NPM_CONFIG_USERCONFIG: "/home/runner/.npmrc",
+      npm_config__authToken: "npm_cfg_secret",
+      NPM_CONFIG_REGISTRY_TOKEN: "npm_reg_secret",
+    });
+    expect(cleaned).toEqual({
+      PATH: "/usr/bin",
+      TMPDIR: "/tmp/safe",
+    });
+  });
+
+  test("rejects a tampered on-disk tarball before invoking npm publish and leaves target untouched", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "yurucommu-tarball-check-"));
+    try {
+      const tarballPath = join(tempDir, "pkg.tgz");
+      await writeFile(tarballPath, "original-tarball-bytes");
+      const preparedIntegrity = await computeTarballIntegrity(tarballPath);
+      await writeFile(tarballPath, "tampered-tarball-bytes");
+
+      let publishCalls = 0;
+      let registryReads = 0;
+      const error = await publishPreparedPackage(
+        {
+          packageName: "@takosjp/example",
+          version: "3.4.5",
+          integrity: preparedIntegrity,
+          tarballPath,
+          packageRoot: process.cwd(),
+        },
+        {
+          publishedPackageIntegrity: async () => {
+            registryReads += 1;
+            return undefined;
+          },
+          runCommand: () => {
+            publishCalls += 1;
+            return { status: 0, stdout: "published", stderr: "" };
+          },
+          verifyPublishedIntegrity: async () => {},
+        },
+      ).then(
+        () => null,
+        (err: unknown) => err,
+      );
+
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain(
+        "does not match prepared integrity",
+      );
+      expect(error).not.toHaveProperty("targetTouched");
+      expect(publishCalls).toBe(0);
+      expect(registryReads).toBe(0);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

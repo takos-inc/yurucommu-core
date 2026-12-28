@@ -58,6 +58,7 @@ import {
   getInstanceFetchSignerByDb,
 } from "../../../lib/activitypub-actor-cache.ts";
 import {
+  canonicalizeActivityPubActorId,
   isSameActivityPubActor,
   normalizeActivityPubActorId,
 } from "../../../lib/activitypub-actor-identity.ts";
@@ -814,8 +815,11 @@ export async function fetchAndPersistAnnouncedNote(
   if (note.id !== objectId) return false;
   if (!typeIncludes(note.type, "Note")) return false;
 
-  const attributedTo =
+  const rawAttributedTo =
     typeof note.attributedTo === "string" ? note.attributedTo : null;
+  const attributedTo = rawAttributedTo
+    ? canonicalizeActivityPubActorId(rawAttributedTo)
+    : null;
   if (!attributedTo || !isSafeRemoteUrl(attributedTo)) return false;
   if (!validateInboundObjectIdentity(objectId, attributedTo, baseUrl).ok) {
     return false;

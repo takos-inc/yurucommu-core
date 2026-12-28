@@ -66,6 +66,8 @@ export function communityRequiresMembership(
 export type CommunityGateObject = {
   audienceJson?: string | null;
   communityApId?: string | null;
+  type?: string | null;
+  attributedTo?: string | null;
 };
 
 export type CommunityReadAdmission = {
@@ -104,7 +106,7 @@ export function isAddressedToCommunity(obj: CommunityGateObject): boolean {
  * Extract the community AP IDs an object is addressed to. Prefers the explicit
  * `communityApId` column when present, otherwise reads them out of `audienceJson`.
  */
-function communityApIdsFor(obj: CommunityGateObject): string[] {
+export function communityApIdsFor(obj: CommunityGateObject): string[] {
   const ids = new Set<string>();
   if (obj.communityApId) ids.add(obj.communityApId);
   const audience = safeJsonParse<unknown[]>(obj.audienceJson ?? "[]", []);
@@ -164,11 +166,13 @@ export async function canViewerReadObject(
 
   if (communityRows.some((row) => row.deletedAt !== null)) return false;
 
+  const storyCommunityApId =
+    obj.type === "Story" && obj.communityApId ? obj.communityApId : null;
   const privateRows = communityRows.filter((row) =>
     communityRequiresMembership(row.visibility),
   );
 
-  if (privateRows.length === 0) {
+  if (privateRows.length === 0 && !storyCommunityApId) {
     onAllowed?.({
       ids: communityIds,
       rows: communityRows,
@@ -177,32 +181,52 @@ export async function canViewerReadObject(
     return true;
   }
 
-  // Addressed to at least one private community: an anonymous viewer can never
+  // Addressed to at least one private community or a community-scoped Story
+  // (members-only even in public communities): an anonymous viewer can never
   // satisfy membership, so fail closed.
   if (!viewerApId) return false;
 
-  const privateApIds = privateRows.map((r) => r.apId);
-  let membership: { communityApId: string } | undefined;
-  for (const chunk of chunkForInClause(privateApIds)) {
-    membership = await db
+  if (storyCommunityApId) {
+    const storyMembership = await db
       .select({ communityApId: communityMembers.communityApId })
       .from(communityMembers)
       .where(
         and(
-          inArray(communityMembers.communityApId, chunk),
+          eq(communityMembers.communityApId, storyCommunityApId),
           eq(communityMembers.actorApId, viewerApId),
         ),
       )
       .limit(1)
       .get();
-    if (membership) break;
+    if (!storyMembership) return false;
   }
 
-  if (!membership) return false;
+  const otherPrivateApIds = privateRows
+    .map((r) => r.apId)
+    .filter((id) => id !== storyCommunityApId);
+  let membership: { communityApId: string } | undefined;
+  if (otherPrivateApIds.length > 0) {
+    for (const chunk of chunkForInClause(otherPrivateApIds)) {
+      membership = await db
+        .select({ communityApId: communityMembers.communityApId })
+        .from(communityMembers)
+        .where(
+          and(
+            inArray(communityMembers.communityApId, chunk),
+            eq(communityMembers.actorApId, viewerApId),
+          ),
+        )
+        .limit(1)
+        .get();
+      if (membership) break;
+    }
+    if (!membership) return false;
+  }
+
   onAllowed?.({
     ids: communityIds,
     rows: communityRows,
-    memberCommunity: membership.communityApId,
+    memberCommunity: storyCommunityApId ?? membership?.communityApId ?? null,
   });
   return true;
 }
@@ -263,10 +287,24 @@ export async function communityReadableApIds<
     }
   }
 
-  // Which of those private communities is the viewer a member of?
+  // Community-scoped Stories are members-only even in public communities,
+  // except for the Story's own author (matching canViewerReadObjectFull).
+  const storyMemberRequiredSet = new Set<string>();
+  for (const o of objs) {
+    if (
+      o.type === "Story" &&
+      o.communityApId &&
+      (!viewerApId || o.attributedTo !== viewerApId)
+    ) {
+      storyMemberRequiredSet.add(o.communityApId);
+    }
+  }
+
+  // Which of those membership-required communities is the viewer a member of?
+  const memberCheckSet = new Set([...privateSet, ...storyMemberRequiredSet]);
   const viewerMemberSet = new Set<string>();
-  if (viewerApId && privateSet.size > 0) {
-    for (const chunk of chunkForInClause([...privateSet])) {
+  if (viewerApId && memberCheckSet.size > 0) {
+    for (const chunk of chunkForInClause([...memberCheckSet])) {
       const rows = await db
         .select({ communityApId: communityMembers.communityApId })
         .from(communityMembers)
@@ -283,6 +321,23 @@ export async function communityReadableApIds<
   for (const o of objs) {
     const communityIds = perObjectCommunityIds.get(o.apId) ?? [];
     if (communityIds.some((id) => deletedSet.has(id))) continue;
+
+    if (o.type === "Story" && o.communityApId) {
+      if (viewerApId && o.attributedTo === viewerApId) {
+        readable.add(o.apId);
+      } else if (viewerApId && viewerMemberSet.has(o.communityApId)) {
+        const otherPrivate = communityIds.filter(
+          (id) => id !== o.communityApId && privateSet.has(id),
+        );
+        if (
+          otherPrivate.length === 0 ||
+          otherPrivate.some((id) => viewerMemberSet.has(id))
+        ) {
+          readable.add(o.apId);
+        }
+      }
+      continue;
+    }
 
     const privateForObj = communityIds.filter((id) => privateSet.has(id));
     if (privateForObj.length === 0) {

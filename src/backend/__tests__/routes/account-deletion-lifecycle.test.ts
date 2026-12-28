@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { and, eq } from "drizzle-orm";
 
 import {
+  accountDeletions,
   activities,
   actors,
   mediaBlobDeletionClaims,
@@ -12,6 +13,7 @@ import {
   type Database,
 } from "../../../db/index.ts";
 import { createYurucommuBackendApp } from "../../public.ts";
+import { resumeAbandonedAccountDeletions } from "../../lib/account-deletion-lifecycle.ts";
 import { hashSessionIdForEnv } from "../../lib/crypto.ts";
 import { createActor } from "../../routes/auth-helpers.ts";
 import type { Env } from "../../types.ts";
@@ -466,4 +468,106 @@ test("owner deletion completes for legacy ownership sets larger than the account
   for (const profile of legacyProfiles) {
     expect((await actorState(db, profile.apId))?.deletedAt).toBeTruthy();
   }
+});
+
+test("permanently failing abandoned deletion backs off instead of resetting to epoch and starving other deletions", async () => {
+  const { db } = await createTestDb();
+  const owner = await seedOwner(db);
+  const wedged = await createActor(db, envFor(db), {
+    username: "wedged",
+    name: "Wedged",
+    takosUserId: "local:wedged",
+    role: "member",
+  });
+  const healthy = await createActor(db, envFor(db), {
+    username: "healthy",
+    name: "Healthy",
+    takosUserId: "local:healthy",
+    role: "member",
+  });
+
+  // Pin wedged's media upload with a pre-existing foreign local object so its
+  // deletion fails permanently until the reference is cleared.
+  const pinnedKey = canonicalKey("wedged-pinned-media");
+  await db.insert(mediaUploads).values({
+    id: "wedged-upload",
+    r2Key: pinnedKey,
+    uploaderApId: wedged.apId,
+    contentType: "image/jpeg",
+    size: 64,
+  });
+  await db.insert(objects).values({
+    apId: `${APP_URL}/ap/objects/foreign-pin-for-wedged`,
+    type: "Note",
+    attributedTo: owner.apId,
+    content: "foreign reference",
+    attachmentsJson: JSON.stringify([{ url: `/media/${pinnedKey.slice(8)}` }]),
+    visibility: "public",
+    isLocal: 1,
+  });
+
+  // Trigger wedged's deletion (fails and remains reserved) and seed healthy's
+  // abandoned deletion with an expired lease slightly newer than wedged.
+  await seedSession(db, wedged.apId, "wedged-sess");
+  await seedSession(db, healthy.apId, "healthy-sess");
+  const env = envFor(
+    db,
+    objectStore(async () => {}),
+  );
+  const failRes = await appFor().fetch(
+    cookieRequest("/api/actors/me/delete", "POST", "wedged-sess"),
+    env,
+  );
+  expect(failRes.status).toBe(500);
+
+  // Put healthy into an abandoned deletion state as well by injecting a one-shot
+  // storage failure during interactive deletion, then expiring both leases.
+  let failHealthyOnce = true;
+  const healthyKey = canonicalKey("healthy-media");
+  await db.insert(mediaUploads).values({
+    id: "healthy-upload",
+    r2Key: healthyKey,
+    uploaderApId: healthy.apId,
+    contentType: "image/jpeg",
+    size: 64,
+  });
+  const healthyFailRes = await appFor().fetch(
+    cookieRequest("/api/actors/me/delete", "POST", "healthy-sess"),
+    envFor(
+      db,
+      objectStore(async () => {
+        if (failHealthyOnce) {
+          failHealthyOnce = false;
+          throw new Error("transient storage outage");
+        }
+      }),
+    ),
+  );
+  expect(healthyFailRes.status).toBe(500);
+
+  // Order wedged BEFORE healthy by leaseExpiresAt so wedged is processed first.
+  await db
+    .update(accountDeletions)
+    .set({ leaseExpiresAt: "2025-01-01T00:00:00.000Z" })
+    .where(eq(accountDeletions.rootActorApId, wedged.apId));
+  await db
+    .update(accountDeletions)
+    .set({ leaseExpiresAt: "2025-01-02T00:00:00.000Z" })
+    .where(eq(accountDeletions.rootActorApId, healthy.apId));
+
+  const beforeResume = Date.now();
+  await expect(resumeAbandonedAccountDeletions(env, 2)).rejects.toThrow();
+
+  // Healthy completed in the same pass despite wedged failing first.
+  expect((await actorState(db, healthy.apId))?.deletedAt).toBeTruthy();
+  const remaining = await db.select().from(accountDeletions);
+  expect(remaining).toHaveLength(1);
+  expect(remaining[0]!.rootActorApId).toBe(wedged.apId);
+  // Wedged's lease was backed off into the future (not reset to 1970 epoch).
+  expect(Date.parse(remaining[0]!.leaseExpiresAt)).toBeGreaterThan(
+    beforeResume + 60_000,
+  );
+
+  // Next retention pass immediately succeeds cleanly without being starved.
+  expect(await resumeAbandonedAccountDeletions(env, 2)).toBe(0);
 });

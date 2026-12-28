@@ -15,6 +15,12 @@ interface LoginLockoutRecord {
   lockoutUntil: number | null;
 }
 
+export interface LoginLockoutConfig {
+  readonly maxFailedAttempts: number;
+  readonly lockoutMs: number;
+  readonly trackingWindowMs: number;
+}
+
 export const LOGIN_LOCKOUT_CONFIG = {
   maxFailedAttempts: 5,
   // How long a tripped lock holds.
@@ -27,7 +33,19 @@ export const LOGIN_LOCKOUT_CONFIG = {
   // 5-attempt cap means idling no longer resets the counter, so the 5th failure
   // within the hour actually engages the lock.
   trackingWindowMs: 60 * 60 * 1000,
-} as const;
+} as const satisfies LoginLockoutConfig;
+
+/**
+ * Instance-wide password-credential lockout applied alongside per-IP lockout.
+ * Password login protects a single owner credential, so a distributed caller
+ * rotating source IPs (or behind a misconfigured proxy) must still hit a hard
+ * cap across all IPs combined.
+ */
+export const GLOBAL_PASSWORD_LOCKOUT_CONFIG = {
+  maxFailedAttempts: 20,
+  lockoutMs: 15 * 60 * 1000,
+  trackingWindowMs: 60 * 60 * 1000,
+} as const satisfies LoginLockoutConfig;
 
 const LOCKOUT_KEY_PREFIX = "auth-lockout:v1";
 const lockoutFallbackStore = new Map<string, LoginLockoutRecord>();
@@ -57,9 +75,13 @@ function parseLockoutRecord(raw: string | null): LoginLockoutRecord | null {
   }
 }
 
-function isRecordExpired(record: LoginLockoutRecord, now: number): boolean {
+function isRecordExpired(
+  record: LoginLockoutRecord,
+  now: number,
+  config: LoginLockoutConfig,
+): boolean {
   if (record.lockoutUntil !== null && record.lockoutUntil <= now) return true;
-  if (now - record.firstFailedAt > LOGIN_LOCKOUT_CONFIG.trackingWindowMs) {
+  if (now - record.firstFailedAt > config.trackingWindowMs) {
     return true;
   }
   return false;
@@ -68,9 +90,10 @@ function isRecordExpired(record: LoginLockoutRecord, now: number): boolean {
 function normalizeLockoutRecord(
   record: LoginLockoutRecord | null,
   now: number,
+  config: LoginLockoutConfig,
 ): LoginLockoutRecord | null {
   if (!record) return null;
-  return isRecordExpired(record, now) ? null : record;
+  return isRecordExpired(record, now, config) ? null : record;
 }
 
 const UNLOCKED_STATUS: LoginLockoutStatus = Object.freeze({
@@ -98,10 +121,12 @@ function toStatus(
 function fallbackRead(
   storageKey: string,
   now: number,
+  config: LoginLockoutConfig,
 ): LoginLockoutRecord | null {
   const record = normalizeLockoutRecord(
     lockoutFallbackStore.get(storageKey) || null,
     now,
+    config,
   );
   if (!record) {
     lockoutFallbackStore.delete(storageKey);
@@ -117,10 +142,11 @@ async function readRecord(
   kv: IKeyValueStore,
   storageKey: string,
   now: number,
+  config: LoginLockoutConfig,
 ): Promise<LoginLockoutRecord | null> {
   try {
     const raw = await kv.get(storageKey);
-    const record = normalizeLockoutRecord(parseLockoutRecord(raw), now);
+    const record = normalizeLockoutRecord(parseLockoutRecord(raw), now, config);
     if (!record) {
       await kv.delete(storageKey);
     }
@@ -130,7 +156,7 @@ async function readRecord(
       event: "auth.lockout.kv_read_failed",
       error: err,
     });
-    return fallbackRead(storageKey, now);
+    return fallbackRead(storageKey, now, config);
   }
 }
 
@@ -139,10 +165,11 @@ async function writeRecord(
   storageKey: string,
   record: LoginLockoutRecord,
   now: number,
+  config: LoginLockoutConfig,
 ): Promise<void> {
   const ttlMs = record.lockoutUntil
     ? record.lockoutUntil - now
-    : LOGIN_LOCKOUT_CONFIG.trackingWindowMs - (now - record.firstFailedAt);
+    : config.trackingWindowMs - (now - record.firstFailedAt);
   const expirationTtl = Math.max(60, Math.ceil(ttlMs / 1000) + 60);
 
   try {
@@ -175,9 +202,10 @@ export async function getLoginLockoutStatus(
   kv: IKeyValueStore,
   clientKey: string,
   now = Date.now(),
+  config: LoginLockoutConfig = LOGIN_LOCKOUT_CONFIG,
 ): Promise<LoginLockoutStatus> {
   const storageKey = getLockoutStorageKey(clientKey);
-  const record = await readRecord(kv, storageKey, now);
+  const record = await readRecord(kv, storageKey, now, config);
   return toStatus(record, now);
 }
 
@@ -185,9 +213,10 @@ export async function recordFailedLoginAttempt(
   kv: IKeyValueStore,
   clientKey: string,
   now = Date.now(),
+  config: LoginLockoutConfig = LOGIN_LOCKOUT_CONFIG,
 ): Promise<LoginLockoutStatus> {
   const storageKey = getLockoutStorageKey(clientKey);
-  const existing = await readRecord(kv, storageKey, now);
+  const existing = await readRecord(kv, storageKey, now, config);
 
   // Already locked out -- return current status without extending
   if (
@@ -209,15 +238,15 @@ export async function recordFailedLoginAttempt(
   // current KV-backed control.
   const failedAttempts = (existing?.failedAttempts ?? 0) + 1;
   const firstFailedAt = existing?.firstFailedAt ?? now;
-  const shouldLock = failedAttempts >= LOGIN_LOCKOUT_CONFIG.maxFailedAttempts;
+  const shouldLock = failedAttempts >= config.maxFailedAttempts;
 
   const next: LoginLockoutRecord = {
     failedAttempts,
     firstFailedAt,
-    lockoutUntil: shouldLock ? now + LOGIN_LOCKOUT_CONFIG.lockoutMs : null,
+    lockoutUntil: shouldLock ? now + config.lockoutMs : null,
   };
 
-  await writeRecord(kv, storageKey, next, now);
+  await writeRecord(kv, storageKey, next, now, config);
   return toStatus(next, now);
 }
 

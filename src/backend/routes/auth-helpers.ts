@@ -51,6 +51,7 @@ import {
   takosumiGrantIsAppOwner,
   type VerifiedTakosumiAppGrant,
 } from "../lib/oidc-id-token.ts";
+import { hasForeignMediaReference } from "../lib/media-ownership.ts";
 
 export type { VerifiedTakosumiAppGrant } from "../lib/oidc-id-token.ts";
 
@@ -547,10 +548,16 @@ export async function createActorFromOAuth(
     }
   }
 
-  const { name, iconUrl } = sanitizeOAuthProfile(userInfo);
+  const sanitized = sanitizeOAuthProfile(userInfo);
+  const candidateApId = actorApId(env.APP_URL, username);
+  const iconUrl =
+    sanitized.iconUrl &&
+    !(await hasForeignMediaReference(db, candidateApId, sanitized.iconUrl))
+      ? sanitized.iconUrl
+      : null;
   return await createActor(db, env, {
     username,
-    name,
+    name: sanitized.name,
     iconUrl: iconUrl ?? undefined,
     takosUserId: providerUserId,
     role: actorCount === 0 ? "owner" : "member",
@@ -730,11 +737,16 @@ export async function findOrCreateOAuthActor(
     }
   } else {
     await assertActorNotReserved(db, actorData.apId);
-    const { name, iconUrl } = sanitizeOAuthProfile(userInfo);
+    const sanitized = sanitizeOAuthProfile(userInfo);
+    const iconUrl =
+      sanitized.iconUrl &&
+      !(await hasForeignMediaReference(db, actorData.apId, sanitized.iconUrl))
+        ? sanitized.iconUrl
+        : null;
     actorData = await db
       .update(actors)
       .set({
-        name,
+        name: sanitized.name,
         ...(iconUrl ? { iconUrl } : {}),
       })
       .where(actorIdentityMatches(actorData.apId, actorData))

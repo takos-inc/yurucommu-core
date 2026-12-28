@@ -7,7 +7,10 @@ import {
   mediaUploads,
   objects,
 } from "../../db/index.ts";
-import { canViewerReadObject } from "./community-visibility.ts";
+import {
+  canViewerReadObject,
+  communityApIdsFor,
+} from "./community-visibility.ts";
 import { canViewerReadObjectFull } from "./post-visibility.ts";
 
 type MediaAuthResult = { allowed: boolean; reason?: string; isPublic: boolean };
@@ -118,6 +121,23 @@ async function findReferencingObject(
     }
   }
   return null;
+}
+
+function hasNoAudienceScope(
+  obj: Pick<ReferencingObject, "communityApId" | "audienceJson">,
+): boolean {
+  if (obj.communityApId) return false;
+  if (communityApIdsFor(obj).length > 0) return false;
+  // Fail closed on malformed, non-array, or non-empty audienceJson so any
+  // community/audience-scoped object (including private-community chat Notes
+  // whose community scope lives in audienceJson while communityApId is NULL)
+  // stays non-cacheable (ALLOW_PRIVATE / Cache-Control: private, no-store).
+  try {
+    const parsed: unknown = JSON.parse(obj.audienceJson);
+    return Array.isArray(parsed) && parsed.length === 0;
+  } catch {
+    return false;
+  }
 }
 
 // Check if user can access media based on associated object visibility
@@ -251,10 +271,11 @@ export async function checkMediaAuthorization(
   }
 
   // Only ordinary world-readable objects may use shared/public caching.
-  // Community content and Stories remain non-cacheable even when the
-  // canonical gate admits the current viewer.
+  // Community content (whether scoped via communityApId or audienceJson, such
+  // as private-community chat messages), malformed audienceJson, and Stories
+  // remain non-cacheable even when the canonical gate admits the current viewer.
   if (
-    !obj.communityApId &&
+    hasNoAudienceScope(obj) &&
     obj.type !== "Story" &&
     (obj.visibility === "public" || obj.visibility === "unlisted")
   ) {

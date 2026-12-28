@@ -9,6 +9,7 @@ import { sha256Hex } from "../../lib/delivery/transformers.ts";
 import { getInstanceActor, loadFederatedCommunity } from "./query-helpers.ts";
 import { isTrustedRemoteActivityId } from "../../lib/remote-activity-id.ts";
 import {
+  canonicalizeActivityPubActorId,
   isActorMismatch,
   signingActorFromKeyId,
 } from "../../lib/activitypub-actor-identity.ts";
@@ -205,13 +206,14 @@ async function verifyAndParseInbox(
     return c.json({ error: "Actor mismatch" }, 401);
   }
 
-  // From this point onward the key owner is the authoritative actor spelling.
-  // The actor document fetched during signature verification asserts this exact
-  // URL as its id, whereas the envelope may carry an accepted cosmetic variant.
-  // Keeping the original body in rawActivityJson preserves protocol evidence;
-  // normalizing the dispatched Activity prevents one verified identity from
-  // creating separate relationship keys merely by toggling host case or `/`.
-  const actor = signingActor!;
+  // From this point onward the canonical key owner is the authoritative actor
+  // spelling. Canonicalizing the verified signing actor via WHATWG URL parsing
+  // ensures JS and SQL identity checks (blocked_actors, community_bans, blocks,
+  // mutes, follows dedup) always observe the exact same normalized identity.
+  const actor = canonicalizeActivityPubActorId(signingActor!);
+  if (!actor) {
+    return c.json({ error: "Actor mismatch" }, 401);
+  }
   activity.actor = actor;
 
   // A peer controls Activity.id. Never use that unbounded string as our primary

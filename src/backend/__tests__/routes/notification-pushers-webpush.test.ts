@@ -1241,3 +1241,75 @@ test("an exception after some subscriptions were delivered narrows the retry to 
   expect(second.requests.map((request) => request.url)).toEqual([remainingUrl]);
   expect((await onlyJob(db)).status).toBe("delivered");
 });
+
+test("another actor cannot hijack an existing webpush row by registering an http pusher with the victim's p256dh", async () => {
+  const db = await freshDb();
+  const alice = actor("alice");
+  const mallory = actor("mallory");
+  await seedActor(db, alice);
+  await seedActor(db, mallory);
+  const agent = await createTestUserAgent();
+
+  const registerAlice = await post(appFor(db, alice), webPushBody(agent));
+  expect(registerAlice.status).toBe(200);
+
+  const gatewayEnv = baseEnv({
+    YURUCOMMU_NOTIFICATION_PUSH_GATEWAY_ALLOWED_HOSTS: "push.example",
+  });
+  const hijackRes = await post(
+    appFor(db, mallory),
+    {
+      product: "yurucommu",
+      pusher: {
+        kind: "http",
+        app_id: "jp.takos.yurucommu.web",
+        app_display_name: "Yurucommu",
+        pushkey: agent.p256dhBase64Url,
+        data: { url: GATEWAY_URL },
+      },
+    },
+    gatewayEnv,
+  );
+  expect(hijackRes.status).toBe(409);
+
+  // Alice's webpush subscription row remains intact and owned by Alice.
+  const rows = await registeredPushers(db);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]!.actorApId).toBe(alice.ap_id);
+  expect(rows[0]!.kind).toBe("webpush");
+
+  // Positive control: legitimate http-to-http reassignment of a non-webpush
+  // device token still succeeds, and Alice can still update her own row.
+  const aliceHttp = await post(
+    appFor(db, alice),
+    {
+      product: "yurucommu",
+      pusher: {
+        kind: "http",
+        app_id: "jp.takos.yurucommu.web",
+        app_display_name: "Yurucommu",
+        pushkey: "shared-fcm-device-token",
+        data: { url: GATEWAY_URL },
+      },
+    },
+    gatewayEnv,
+  );
+  expect(aliceHttp.status).toBe(200);
+  const malloryHttp = await post(
+    appFor(db, mallory),
+    {
+      product: "yurucommu",
+      pusher: {
+        kind: "http",
+        app_id: "jp.takos.yurucommu.web",
+        app_display_name: "Yurucommu",
+        pushkey: "shared-fcm-device-token",
+        data: { url: GATEWAY_URL },
+      },
+    },
+    gatewayEnv,
+  );
+  expect(malloryHttp.status).toBe(200);
+  const refreshAliceWebPush = await post(appFor(db, alice), webPushBody(agent));
+  expect(refreshAliceWebPush.status).toBe(200);
+});

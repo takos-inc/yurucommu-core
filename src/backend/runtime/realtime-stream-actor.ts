@@ -7,11 +7,39 @@ import type {
   ActorTurn,
 } from "./actor-context.ts";
 import {
-  consumeOneTimeTicket,
+  consumeOneTimeTicketWithMetadata,
   mintOneTimeTicket,
+  revokeOneTimeTickets,
   type OneTimeTicketStorage,
 } from "./one-time-ticket.ts";
-import { RealtimeStream, type RealtimeRepository } from "./realtime-stream.ts";
+import {
+  RealtimeStream,
+  type RealtimeRepository,
+  type RealtimeSocketSession,
+} from "./realtime-stream.ts";
+
+const TICKET_TTL_MS = 60_000;
+
+function parseStoredSocketSession(
+  value: unknown,
+): RealtimeSocketSession | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.sessionKey !== "string" ||
+    record.sessionKey.length === 0 ||
+    typeof record.expiresAtMs !== "number" ||
+    !Number.isFinite(record.expiresAtMs)
+  ) {
+    return null;
+  }
+  return {
+    sessionKey: record.sessionKey,
+    expiresAtMs: record.expiresAtMs,
+  };
+}
 
 // JSON number normalization can expand short exponent notation (1e20 -> 21
 // digits). Six times the admitted wire budget covers that expansion, escaped
@@ -127,9 +155,44 @@ function repository(sql: ActorContext["storage"]): RealtimeRepository {
       });
       return JSON.parse(parts.join("")) as RealtimeEvent;
     },
-    mintTicket: () => mintOneTimeTicket(tickets, { prefix: "ticket:" }),
-    consumeTicket: (ticket) =>
-      consumeOneTimeTicket(tickets, ticket, { prefix: "ticket:" }),
+    mintTicket: (session) =>
+      mintOneTimeTicket(tickets, {
+        prefix: "ticket:",
+        ...(session
+          ? {
+              ttlMs: Math.min(
+                TICKET_TTL_MS,
+                Math.max(1, session.expiresAtMs - Date.now()),
+              ),
+              metadata: {
+                sessionKey: session.sessionKey,
+                expiresAtMs: session.expiresAtMs,
+              },
+            }
+          : {}),
+      }),
+    async consumeTicket(ticket) {
+      const result = await consumeOneTimeTicketWithMetadata(tickets, ticket, {
+        prefix: "ticket:",
+      });
+      if (!result.valid) return { valid: false };
+      const session = parseStoredSocketSession(result.metadata);
+      return session ? { valid: true, session } : { valid: true };
+    },
+    revokeTickets: ({ sessionKey, all }) =>
+      revokeOneTimeTickets(
+        tickets,
+        { prefix: "ticket:" },
+        all
+          ? undefined
+          : (metadata) => {
+              const session = parseStoredSocketSession(metadata);
+              return session !== null && session.sessionKey === sessionKey;
+            },
+      ),
+    async clearEvents() {
+      await sql.execute("DELETE FROM realtime_events");
+    },
   };
 }
 
@@ -148,10 +211,44 @@ export class RealtimeStreamActor {
     // Synchronous capture only; every event may get a fresh instance.
     this.stream = new RealtimeStream(repository(context.storage), {
       list: () => context.sockets.list(),
-      async accept(request) {
-        const { response } = await context.sockets.accept(request);
+      async getSession(ws) {
+        const socketId = (ws as ActorSocket).id;
+        if (typeof socketId !== "string" || socketId.length === 0) return null;
+        const { rows } = await context.storage.query(
+          "SELECT session_key, expires_at FROM realtime_socket_sessions WHERE socket_id = ?",
+          [socketId],
+        );
+        const row = rows[0];
+        if (
+          !row ||
+          typeof row.session_key !== "string" ||
+          typeof row.expires_at !== "number"
+        ) {
+          return null;
+        }
+        return {
+          sessionKey: row.session_key,
+          expiresAtMs: row.expires_at,
+        };
+      },
+      async onSocketClosed(ws) {
+        const socketId = (ws as ActorSocket).id;
+        if (typeof socketId !== "string" || socketId.length === 0) return;
+        await context.storage.execute(
+          "DELETE FROM realtime_socket_sessions WHERE socket_id = ?",
+          [socketId],
+        );
+      },
+      async accept(request, session) {
+        const { response, socket } = await context.sockets.accept(request);
+        if (session) {
+          await context.storage.execute(
+            "INSERT INTO realtime_socket_sessions (socket_id, session_key, expires_at) VALUES (?, ?, ?) ON CONFLICT(socket_id) DO UPDATE SET session_key = excluded.session_key, expires_at = excluded.expires_at",
+            [socket.id, session.sessionKey, session.expiresAtMs],
+          );
+        }
         // Preserve the Host-branded response. Never construct a native pair or
-        // mint status 101 here. No per-socket application state is needed.
+        // mint status 101 here, and keep opaque socket attachments untouched.
         return response;
       },
     });
@@ -169,6 +266,9 @@ export class RealtimeStreamActor {
       },
       {
         sql: "CREATE TABLE IF NOT EXISTS realtime_tickets (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+      },
+      {
+        sql: "CREATE TABLE IF NOT EXISTS realtime_socket_sessions (socket_id TEXT PRIMARY KEY, session_key TEXT NOT NULL, expires_at INTEGER NOT NULL)",
       },
       {
         sql: "INSERT INTO realtime_head (singleton, seq) VALUES (1, 0) ON CONFLICT(singleton) DO NOTHING",

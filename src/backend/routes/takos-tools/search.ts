@@ -122,8 +122,10 @@ async function searchPosts(
         // surfaces return identical results and the agent path uses the FTS index
         // instead of a full-table substring scan.
         postContentSearchPredicate(query),
+        eq(objects.type, "Note"),
         eq(objects.visibility, "public"),
         NO_AUDIENCE_PREDICATE,
+        isNull(objects.communityApId),
         isNull(objects.deletedAt),
         // Honor the caller's block/mute filter, matching the web search +
         // feed surfaces, plus the global operator defederation boundary.
@@ -157,8 +159,10 @@ async function getTrending(c: ToolContext, input: Input) {
     .from(objects)
     .where(
       and(
+        eq(objects.type, "Note"),
         eq(objects.visibility, "public"),
         NO_AUDIENCE_PREDICATE,
+        isNull(objects.communityApId),
         isNull(objects.deletedAt),
         operatorActorNotBlockedSql(sql`${objects.attributedTo}`),
         sql`${objects.published} > ${sinceDate}`,

@@ -266,3 +266,97 @@ test("hosted static assets preserve content type and cache headers", async () =>
   );
   expect(res.headers.get("Cache-Control")).toEqual("public, max-age=3600");
 });
+
+test("hosted XML, XHTML, SVG, and arbitrary content types receive sandbox CSP without allow-same-origin", async () => {
+  const app = createYurucommuBackendApp();
+  const media = new MemoryR2Bucket();
+  const cases = [
+    [
+      "feed.xml",
+      "application/xml",
+      '<?xml version="1.0"?><x xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></x>',
+    ],
+    ["doc.xml", "text/xml; charset=utf-8", "<root/>"],
+    [
+      "page.xhtml",
+      "application/xhtml+xml",
+      '<html xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></html>',
+    ],
+    [
+      "icon.svg",
+      "image/svg+xml",
+      '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>',
+    ],
+    ["payload.bin", "application/octet-stream", "raw-bytes"],
+    ["main.js", "application/javascript", "export const x = 1;"],
+  ] as const;
+
+  for (const [path, contentType, body] of cases) {
+    await media.put(`hosted/client-1/demo/${path}`, body, {
+      httpMetadata: { contentType },
+    });
+    const res = await app.fetch(
+      new Request(`https://test.local/hosted/client-1/demo/${path}`),
+      createEnv(media),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe(contentType);
+    expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    const csp = res.headers.get("Content-Security-Policy") ?? "";
+    if (
+      contentType.startsWith("application/xml") ||
+      contentType.startsWith("text/xml")
+    ) {
+      expect(csp).toContain("sandbox");
+      expect(csp).not.toContain("allow-scripts");
+    } else {
+      expect(csp).toContain("sandbox allow-scripts allow-downloads");
+    }
+    expect(csp).toContain("form-action 'none'");
+    expect(csp).not.toContain("allow-same-origin");
+    expect(csp).not.toContain("https://unpkg.com");
+  }
+});
+
+test("apps deploy rejects control characters in file contentType", async () => {
+  const app = createYurucommuBackendApp();
+  const media = new MemoryR2Bucket();
+  const fetchStub = stub(globalThis, "fetch", () =>
+    Promise.resolve(
+      new Response(
+        JSON.stringify({
+          active: true,
+          scope: "apps:deploy",
+          sub: "client-1",
+          client_id: "takos-client",
+        }),
+        { headers: { "Content-Type": "application/json" } },
+      ),
+    ),
+  );
+  try {
+    const res = await app.fetch(
+      new Request("https://test.local/api/apps/demo/deploy", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer service-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          files: [
+            {
+              path: "evil.xml",
+              content: btoa("<x/>"),
+              contentType: "application/xml\r\nX-Injected: 1",
+            },
+          ],
+        }),
+      }),
+      createEnv(media),
+    );
+    expect(res.status).toBe(400);
+  } finally {
+    fetchStub.restore();
+  }
+});
