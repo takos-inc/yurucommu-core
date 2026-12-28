@@ -11,12 +11,31 @@ import { parseWebFinger } from "./activitypub-validators.ts";
 import { isSafeRemoteUrl, normalizeRemoteDomain } from "./ssrf.ts";
 import type { Env } from "../types.ts";
 import type { Database, D1Statement } from "../../db/index.ts";
-import { activities, actors, follows, runBatch } from "../../db/index.ts";
-import { and, asc, eq, exists, gt, ne, notExists, sql } from "drizzle-orm";
+import {
+  activities,
+  actors,
+  communities,
+  communityBans,
+  follows,
+  runBatch,
+} from "../../db/index.ts";
+import {
+  and,
+  asc,
+  eq,
+  exists,
+  gt,
+  ne,
+  notExists,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
 import { activityApId } from "./ap-ids.ts";
 import { enqueueDeliveriesToActor } from "./delivery/queue.ts";
 import { sha256Hex } from "./delivery/transformers.ts";
+import { activityPubActorIdentityMatchesSql } from "./activitypub-actor-identity-sql.ts";
+import { personalActorNotSuppressedSql } from "./personal-actor-moderation.ts";
 
 const ALIAS_FETCH_TIMEOUT_MS = 15000;
 
@@ -154,7 +173,21 @@ export async function enqueuePersistedMoveRefollows(args: {
 
   while (true) {
     const page = await args.db
-      .select({ apId: activities.apId })
+      .select({
+        apId: activities.apId,
+        // A block/mute or unfollow may have committed after the graph rewrite
+        // (or after a failed Queue send). A retry must not revive its Follow.
+        permitted: sql<number>`CASE WHEN
+          ${personalActorNotSuppressedSql(
+            sql`${args.newActorApId}`,
+            sql`${activities.actorApId}`,
+          )}
+          AND EXISTS (SELECT 1 FROM ${follows}
+            WHERE ${follows.activityApId} = ${activities.apId}
+              AND ${follows.followerApId} = ${activities.actorApId}
+              AND ${follows.followingApId} = ${args.newActorApId})
+          THEN 1 ELSE 0 END`,
+      })
       .from(activities)
       .where(
         and(
@@ -171,11 +204,12 @@ export async function enqueuePersistedMoveRefollows(args: {
       .limit(MOVE_REFOLLOW_PAGE_SIZE);
 
     if (page.length === 0) break;
-    await enqueueDeliveriesToActor(
-      args.env,
-      page.map((row) => row.apId),
-      args.newActorApId,
-    );
+    const permittedIds = page
+      .filter((row) => row.permitted === 1)
+      .map((row) => row.apId);
+    if (permittedIds.length > 0) {
+      await enqueueDeliveriesToActor(args.env, permittedIds, args.newActorApId);
+    }
     found += page.length;
     cursor = page[page.length - 1]!.apId;
     if (page.length < MOVE_REFOLLOW_PAGE_SIZE) break;
@@ -222,6 +256,45 @@ export async function rewriteMovedFollowGraph(args: {
   const acceptedOldFollowee = alias(follows, "move_accepted_old_followee");
   const acceptedOldFollower = alias(follows, "move_accepted_old_follower");
   const duplicateNewFollower = alias(follows, "move_duplicate_new_follower");
+
+  // Evaluate owner/moderator authority inside the graph transaction. A
+  // separate JS preflight would race a concurrent block, privacy change, ban,
+  // or join-policy change. A Move is not a fresh approval by those owners.
+  const transferableTarget = (targetApId: SQL): SQL => {
+    const privateTarget = alias(actors, "move_private_target");
+    const restrictedCommunity = alias(communities, "move_restricted_community");
+    const retainedBans = activityPubActorIdentityMatchesSql(
+      sql`SELECT ${communityBans.bannedApId} FROM ${communityBans}
+        WHERE ${communityBans.communityApId} = ${targetApId}`,
+      args.newActorApId,
+    );
+    return sql`
+      ${personalActorNotSuppressedSql(sql`${args.newActorApId}`, targetApId)}
+      AND ${notExists(
+        args.db
+          .select({ one: sql`1` })
+          .from(privateTarget)
+          .where(
+            and(
+              eq(privateTarget.apId, targetApId),
+              eq(privateTarget.isPrivate, 1),
+            ),
+          ),
+      )}
+      AND ${notExists(
+        args.db
+          .select({ one: sql`1` })
+          .from(restrictedCommunity)
+          .where(
+            and(
+              eq(restrictedCommunity.apId, targetApId),
+              sql`(${restrictedCommunity.joinPolicy} <> 'open' OR ${restrictedCommunity.deletedAt} IS NOT NULL)`,
+            ),
+          ),
+      )}
+      AND NOT EXISTS (${retainedBans})
+    `;
+  };
 
   const decrementLocalFollowers = args.db
     .update(actors)
@@ -275,6 +348,7 @@ export async function rewriteMovedFollowGraph(args: {
                 ),
               ),
           )}
+          OR NOT (${transferableTarget(sql`${actors.apId}`)})
         )`,
       ),
     );
@@ -296,6 +370,7 @@ export async function rewriteMovedFollowGraph(args: {
           and(
             eq(oldAsFollower.followerApId, args.oldActorApId),
             ne(oldAsFollower.followingApId, args.newActorApId),
+            transferableTarget(sql`${oldAsFollower.followingApId}`),
             notExists(
               args.db
                 .select({ one: sql`1` })
@@ -357,6 +432,10 @@ export async function rewriteMovedFollowGraph(args: {
             ne(oldAsFollowee.followerApId, args.newActorApId),
             targetEdgeDoesNotExist,
             localFollowerExists,
+            personalActorNotSuppressedSql(
+              sql`${args.newActorApId}`,
+              sql`${oldAsFollowee.followerApId}`,
+            ),
           ),
         ),
     )

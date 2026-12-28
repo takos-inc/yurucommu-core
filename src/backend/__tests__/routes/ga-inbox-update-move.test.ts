@@ -7,9 +7,16 @@ import {
   actors,
   actorCache,
   activities,
+  blockedActors,
+  blockedDomains,
+  blocks,
+  communities,
+  communityBans,
   deliveryResolutions,
   follows,
+  mutes,
   remoteActorFetchFailures,
+  remoteActorTombstones,
 } from "../../../db/index.ts";
 import { createTestDb } from "../helpers/d1-semantics.ts";
 import type {
@@ -24,6 +31,7 @@ const APP_URL = "https://yuru.test";
 
 const OLD_ACTOR = "https://remote.example/users/old";
 const NEW_ACTOR = "https://remote.example/users/new";
+const SLASH_ACTOR = "https://remote.example/users/slash/";
 const ALICE = "https://remote.example/users/alice";
 const GONE_ACTOR = "https://remote.example/users/gone";
 const TRANSIENT_ACTOR = "https://remote.example/users/transient";
@@ -76,6 +84,21 @@ mock.module("../../lib/federation-fetch.ts", () => ({
           inbox: `${NEW_ACTOR}/inbox`,
           alsoKnownAs: [OLD_ACTOR],
           publicKey: { id: `${NEW_ACTOR}#main-key`, publicKeyPem: "PEM" },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/activity+json" },
+        },
+      );
+    }
+    if (url === SLASH_ACTOR) {
+      return new Response(
+        JSON.stringify({
+          id: SLASH_ACTOR,
+          type: "Person",
+          preferredUsername: "slash",
+          inbox: `${SLASH_ACTOR}inbox`,
+          alsoKnownAs: [OLD_ACTOR],
         }),
         {
           status: 200,
@@ -994,4 +1017,301 @@ test("handleMove resumes durable re-Follows after a Queue send failure", async (
       );
     }),
   ).toBe(true);
+});
+
+test("Move target moderation is checked before fetching or rewriting", async () => {
+  for (const blockedBy of ["actor", "domain", "tombstone", "local"] as const) {
+    fetchedUrls.length = 0;
+    const db = await freshDb();
+    const followee = `${APP_URL}/ap/users/move-target-guard`;
+    await seedActor(db, followee, "move-target-guard");
+    await db.insert(follows).values({
+      followerApId: OLD_ACTOR,
+      followingApId: followee,
+      status: "accepted",
+    });
+
+    const target =
+      blockedBy === "local" ? `${APP_URL}/ap/users/other` : NEW_ACTOR;
+    if (blockedBy === "actor") {
+      await db.insert(blockedActors).values({ actorApId: NEW_ACTOR });
+    } else if (blockedBy === "domain") {
+      await db.insert(blockedDomains).values({ domain: "remote.example" });
+    } else if (blockedBy === "tombstone") {
+      await db.insert(remoteActorTombstones).values({
+        actorApId: NEW_ACTOR,
+        deleteActivityApId: "https://remote.example/activities/deleted",
+      });
+    }
+
+    await handleMove(
+      ctx(db),
+      {
+        type: "Move",
+        actor: OLD_ACTOR,
+        object: OLD_ACTOR,
+        target: target
+          .replace("https://", "HTTPS://")
+          .replace("remote.example", "REMOTE.example"),
+      },
+      OLD_ACTOR,
+    );
+
+    expect(fetchedUrls).toEqual([]);
+    expect(await db.select().from(follows)).toHaveLength(1);
+    expect(await db.select().from(activities)).toHaveLength(0);
+  }
+});
+
+test("Move preserves a consenting destination's exact trailing-slash actor ID", async () => {
+  fetchedUrls.length = 0;
+  const db = await freshDb();
+  const followee = `${APP_URL}/ap/users/move-slash-followee`;
+  await seedActor(db, followee, "move-slash-followee");
+  await db.insert(follows).values({
+    followerApId: OLD_ACTOR,
+    followingApId: followee,
+    status: "accepted",
+  });
+
+  await handleMove(
+    ctx(db),
+    { type: "Move", actor: OLD_ACTOR, object: OLD_ACTOR, target: SLASH_ACTOR },
+    OLD_ACTOR,
+  );
+
+  expect(fetchedUrls).toContain(SLASH_ACTOR);
+  expect(fetchedUrls).not.toContain(SLASH_ACTOR.slice(0, -1));
+  expect(
+    await db
+      .select()
+      .from(follows)
+      .where(
+        and(
+          eq(follows.followerApId, SLASH_ACTOR),
+          eq(follows.followingApId, followee),
+        ),
+      ),
+  ).toHaveLength(1);
+});
+
+test("Move does not inherit personal, private-account, or community approvals", async () => {
+  fetchedUrls.length = 0;
+  const db = await freshDb();
+  const local = (name: string) => `${APP_URL}/ap/users/${name}`;
+  const group = (name: string) => `${APP_URL}/ap/groups/${name}`;
+  const publicActor = local("move-public");
+  const blockedActor = local("move-blocked");
+  const mutedActor = local("move-muted");
+  const privateActor = local("move-private");
+  const allowedFollower = local("move-allowed-follower");
+  const blockedFollower = local("move-blocked-follower");
+  for (const apId of [
+    publicActor,
+    blockedActor,
+    mutedActor,
+    privateActor,
+    allowedFollower,
+    blockedFollower,
+  ]) {
+    await seedActor(db, apId, apId.split("/").at(-1)!);
+  }
+  await db
+    .update(actors)
+    .set({ followerCount: 1 })
+    .where(
+      sql`${actors.apId} IN (${publicActor}, ${blockedActor}, ${mutedActor}, ${privateActor})`,
+    );
+  await db
+    .update(actors)
+    .set({ isPrivate: 1 })
+    .where(eq(actors.apId, privateActor));
+  await db
+    .update(actors)
+    .set({ followingCount: 1 })
+    .where(sql`${actors.apId} IN (${allowedFollower}, ${blockedFollower})`);
+  await db.insert(blocks).values([
+    {
+      blockerApId: blockedActor,
+      blockedApId: "https://REMOTE.example/users/new/",
+    },
+    { blockerApId: blockedFollower, blockedApId: NEW_ACTOR },
+  ]);
+  await db
+    .insert(mutes)
+    .values({ muterApId: mutedActor, mutedApId: NEW_ACTOR });
+
+  for (const [name, joinPolicy] of [
+    ["move-open", "open"],
+    ["move-banned", "open"],
+    ["move-approval", "approval"],
+    ["move-invite", "invite"],
+  ] as const) {
+    const apId = group(name);
+    await db.insert(communities).values({
+      apId,
+      preferredUsername: name,
+      name,
+      inbox: `${apId}/inbox`,
+      outbox: `${apId}/outbox`,
+      followersUrl: `${apId}/followers`,
+      joinPolicy,
+      publicKeyPem: "pub",
+      privateKeyPem: "priv",
+      createdBy: publicActor,
+    });
+  }
+  await db.insert(communityBans).values({
+    communityApId: group("move-banned"),
+    bannedApId: "https://REMOTE.example/users/new/",
+  });
+  for (const followingApId of [
+    publicActor,
+    blockedActor,
+    mutedActor,
+    privateActor,
+    group("move-open"),
+    group("move-banned"),
+    group("move-approval"),
+    group("move-invite"),
+  ]) {
+    await db.insert(follows).values({
+      followerApId: OLD_ACTOR,
+      followingApId,
+      status: "accepted",
+    });
+  }
+  for (const followerApId of [allowedFollower, blockedFollower]) {
+    await db.insert(follows).values({
+      followerApId,
+      followingApId: OLD_ACTOR,
+      status: "accepted",
+    });
+  }
+
+  await handleMove(
+    ctx(db),
+    { type: "Move", actor: OLD_ACTOR, object: OLD_ACTOR, target: NEW_ACTOR },
+    OLD_ACTOR,
+  );
+
+  const newOutbound = await db
+    .select()
+    .from(follows)
+    .where(eq(follows.followerApId, NEW_ACTOR));
+  expect(newOutbound.map((row) => row.followingApId).sort()).toEqual(
+    [publicActor, group("move-open")].sort(),
+  );
+  expect(newOutbound.every((row) => row.status === "accepted")).toBe(true);
+  const newInbound = await db
+    .select()
+    .from(follows)
+    .where(eq(follows.followingApId, NEW_ACTOR));
+  expect(newInbound.map((row) => row.followerApId)).toEqual([allowedFollower]);
+  expect(newInbound[0]?.status).toBe("pending");
+  expect(
+    (
+      await db
+        .select()
+        .from(activities)
+        .where(eq(activities.objectApId, NEW_ACTOR))
+    ).map((row) => row.actorApId),
+  ).toEqual([allowedFollower]);
+  for (const [apId, count] of [
+    [publicActor, 1],
+    [blockedActor, 0],
+    [mutedActor, 0],
+    [privateActor, 0],
+  ] as const) {
+    expect(
+      (
+        await db
+          .select({ count: actors.followerCount })
+          .from(actors)
+          .where(eq(actors.apId, apId))
+          .get()
+      )?.count,
+    ).toBe(count);
+  }
+  for (const apId of [allowedFollower, blockedFollower]) {
+    expect(
+      (
+        await db
+          .select({ count: actors.followingCount })
+          .from(actors)
+          .where(eq(actors.apId, apId))
+          .get()
+      )?.count,
+    ).toBe(0);
+  }
+});
+
+test("Move Queue retry does not resend a follow revoked after graph commit", async () => {
+  fetchedUrls.length = 0;
+  const db = await freshDb();
+  const followers = ["allowed", "blocked", "muted", "unfollowed"].map(
+    (name) => `${APP_URL}/ap/users/move-retry-${name}`,
+  );
+  for (const followerApId of followers) {
+    await seedActor(db, followerApId, followerApId.split("/").at(-1)!);
+    await db.insert(follows).values({
+      followerApId,
+      followingApId: OLD_ACTOR,
+      status: "accepted",
+    });
+  }
+  let failFirst = true;
+  const sentBodies: unknown[] = [];
+  const context = ctx(db, {
+    DELIVERY_QUEUE: {
+      async send() {},
+      async sendBatch(messages: readonly { body: unknown }[]) {
+        if (failFirst) {
+          failFirst = false;
+          throw new Error("injected Queue send failure");
+        }
+        sentBodies.push(...messages.map((message) => message.body));
+      },
+    },
+  });
+  const activity: Activity = {
+    id: `${APP_URL}/ap/activities/move-retry-moderation`,
+    type: "Move",
+    actor: OLD_ACTOR,
+    object: OLD_ACTOR,
+    target: NEW_ACTOR,
+  };
+  await expect(handleMove(context, activity, OLD_ACTOR)).rejects.toThrow(
+    "injected Queue send failure",
+  );
+  await db.insert(blocks).values({
+    blockerApId: followers[1]!,
+    blockedApId: NEW_ACTOR,
+  });
+  await db.insert(mutes).values({
+    muterApId: followers[2]!,
+    mutedApId: NEW_ACTOR,
+  });
+  await db
+    .delete(follows)
+    .where(
+      and(
+        eq(follows.followerApId, followers[3]!),
+        eq(follows.followingApId, NEW_ACTOR),
+      ),
+    );
+
+  await handleMove(context, activity, OLD_ACTOR);
+
+  expect(sentBodies).toHaveLength(1);
+  const sent = sentBodies[0] as { activityId: string };
+  expect(
+    (
+      await db
+        .select({ actorApId: activities.actorApId })
+        .from(activities)
+        .where(eq(activities.apId, sent.activityId))
+        .get()
+    )?.actorApId,
+  ).toBe(followers[0]);
 });

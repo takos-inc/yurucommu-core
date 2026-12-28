@@ -1,6 +1,14 @@
 import { isSafeRemoteUrl } from "../../../lib/ssrf.ts";
-import { getInstanceFetchSignerByDb } from "../../../lib/activitypub-actor-cache.ts";
-import { isSameActivityPubActor } from "../../../lib/activitypub-actor-identity.ts";
+import {
+  getInstanceFetchSignerByDb,
+  isRemoteActorTombstoned,
+} from "../../../lib/activitypub-actor-cache.ts";
+import {
+  canonicalizeActivityPubActorId,
+  isSameActivityPubActor,
+} from "../../../lib/activitypub-actor-identity.ts";
+import { isLocal } from "../../../lib/ap-ids.ts";
+import { isActorBlockedStrict } from "../../../lib/blocklist.ts";
 import {
   destinationDeclaresAlias,
   enqueuePersistedMoveRefollows,
@@ -24,8 +32,14 @@ export async function handleMove(
 ) {
   const db = c.get("db");
   const claimedOldActorApId = getActivityObjectId(activity);
-  const newActorApId = getActivityTargetId(activity);
-  if (!claimedOldActorApId || !newActorApId) return;
+  const rawNewActorApId = getActivityTargetId(activity);
+  if (!claimedOldActorApId || !rawNewActorApId) return;
+  const canonicalNewActorApId = canonicalizeActivityPubActorId(rawNewActorApId);
+  if (!canonicalNewActorApId) return;
+  // The exact actor ID remains the federation key: a remote actor document may
+  // legitimately use a terminal slash. Canonicalize for authority checks
+  // without changing that ID or its destination-consent fetch.
+  const newActorApId = rawNewActorApId;
 
   // Only accept self-move. Signature verification already ensures the request is signed,
   // but we also require Move.object to match Move.actor (defense-in-depth).
@@ -33,16 +47,21 @@ export async function handleMove(
   if (isSameActivityPubActor(actor, newActorApId)) return;
   const oldActorApId = actor;
 
-  if (!isSafeRemoteUrl(newActorApId)) {
-    log.warn("Blocked unsafe Move target", {
-      event: "ap.move.unsafe_target",
+  const baseUrl = c.env.APP_URL;
+  if (
+    !isSafeRemoteUrl(newActorApId) ||
+    isLocal(canonicalNewActorApId, baseUrl) ||
+    (await isActorBlockedStrict(db, canonicalNewActorApId)) ||
+    (await isRemoteActorTombstoned(db, canonicalNewActorApId))
+  ) {
+    log.warn("Rejected Move target", {
+      event: "ap.move.rejected_target",
       newActor: newActorApId,
       oldActor: oldActorApId,
     });
     return;
   }
 
-  const baseUrl = c.env.APP_URL;
   const refollowPrefix = await moveRefollowPrefix({
     baseUrl,
     inboundActivityId: activity.id,
@@ -91,6 +110,15 @@ export async function handleMove(
 
   // Refresh/cache the new actor document (best-effort).
   await refreshActorCache(db, newActorApId, log);
+
+  // The destination may have been blocked or tombstoned while the actor
+  // document was fetched. Do not start a graph rewrite against that actor.
+  if (
+    (await isActorBlockedStrict(db, canonicalNewActorApId)) ||
+    (await isRemoteActorTombstoned(db, canonicalNewActorApId))
+  ) {
+    return;
+  }
 
   await rewriteMovedFollowGraph({
     db,
