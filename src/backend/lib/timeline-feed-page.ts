@@ -1,5 +1,7 @@
 import { and, desc, type SQL } from "drizzle-orm";
 import { objects, type Database } from "../../db/index.ts";
+import type { BatchResponse } from "drizzle-orm/batch";
+import type { BatchDatabase, D1Statement } from "../../db/database.ts";
 import { selectViewerPostInteractionRows } from "./post-interaction-rows.ts";
 import { formatUsername } from "./ap-ids.ts";
 import { chunkForInClause } from "./chunk.ts";
@@ -43,88 +45,27 @@ const NULL_AUTHOR: AuthorInfo = {
   iconUrl: null,
 };
 
-// Batch helper to get author info from either local actors or actor cache
-// This avoids N+1 queries by fetching all authors at once
-async function batchGetAuthorInfo(
+// Drizzle preserves the query order and maps each result through its own
+// projection. A driver without batch can run these independent reads together.
+// Never repeat a failed batch by falling back to individual queries.
+type FeedRead = D1Statement & PromiseLike<unknown>;
+async function readPageDetails<T extends readonly [FeedRead, ...FeedRead[]]>(
   db: Database,
-  apIds: string[],
-): Promise<Map<string, AuthorInfo>> {
-  if (apIds.length === 0) return new Map();
-
-  const uniqueApIds = [...new Set(apIds)];
-
-  const [localActors, cachedActors] = await Promise.all([
-    selectActorDisplayRows(db, "local", uniqueApIds),
-    selectActorDisplayRows(db, "cached", uniqueApIds),
-  ]);
-
-  const result = new Map<string, AuthorInfo>();
-
-  // Cached actors first; local actors override
-  for (const a of cachedActors) {
-    result.set(a.apId, {
-      preferredUsername: a.preferredUsername,
-      name: a.name,
-      iconUrl: a.iconUrl,
-    });
+  queries: T,
+): Promise<BatchResponse<T>> {
+  const adapter = db as Partial<BatchDatabase>;
+  const rows =
+    typeof adapter.batch === "function"
+      ? await adapter.batch(queries)
+      : await Promise.all(queries);
+  if (
+    !Array.isArray(rows) ||
+    rows.length !== queries.length ||
+    !rows.every(Array.isArray)
+  ) {
+    throw new Error("Incomplete timeline lookup");
   }
-  for (const a of localActors) {
-    result.set(a.apId, {
-      preferredUsername: a.preferredUsername,
-      name: a.name,
-      iconUrl: a.iconUrl,
-    });
-  }
-
-  return result;
-}
-
-// Batch helper to check interaction status for multiple objects
-// This avoids N+1 queries by fetching all interactions at once
-async function batchGetInteractionStatus(
-  db: Database,
-  viewerApId: string,
-  objectApIds: string[],
-): Promise<{
-  likedSet: Set<string>;
-  bookmarkedSet: Set<string>;
-  repostedSet: Set<string>;
-}> {
-  if (!viewerApId || objectApIds.length === 0) {
-    return {
-      likedSet: new Set(),
-      bookmarkedSet: new Set(),
-      repostedSet: new Set(),
-    };
-  }
-
-  // Chunk the IN() lists: `eq(actorApId) + inArray(objectApIds)` is 1 + N bound
-  // params, and a full page of N=100 ids would exceed D1's 100-param ceiling
-  // (libsql tests don't enforce it, so this only 500'd in prod). Chunking by 90
-  // makes the batch robust to any page size, independent of the caller's clamp.
-  const collect = async (
-    sel: (ids: string[]) => Promise<{ objectApId: string }[]>,
-  ): Promise<Set<string>> => {
-    const out = new Set<string>();
-    for (const chunk of chunkForInClause(objectApIds)) {
-      for (const r of await sel(chunk)) out.add(r.objectApId);
-    }
-    return out;
-  };
-
-  const [likedSet, bookmarkedSet, repostedSet] = await Promise.all([
-    collect((ids) =>
-      selectViewerPostInteractionRows(db, "like", viewerApId, ids),
-    ),
-    collect((ids) =>
-      selectViewerPostInteractionRows(db, "bookmark", viewerApId, ids),
-    ),
-    collect((ids) =>
-      selectViewerPostInteractionRows(db, "announce", viewerApId, ids),
-    ),
-  ]);
-
-  return { likedSet, bookmarkedSet, repostedSet };
+  return rows as BatchResponse<T>;
 }
 
 // Format a post row and its resolved author/interaction data into the API response shape
@@ -161,13 +102,36 @@ export async function resolveAndFormatPosts(
   posts: PostFeedRow[],
   viewerApId: string,
 ): Promise<Record<string, unknown>[]> {
-  const authorApIds = posts.map((p) => p.attributedTo);
-  const postApIds = posts.map((p) => p.apId);
+  const result: Record<string, unknown>[] = [];
+  // A full page may exceed D1's bind limit. Bound both the author and post
+  // lists before preparing any queries, leaving room for the viewer parameter.
+  for (const page of chunkForInClause(posts)) {
+    const authors = [...new Set(page.map((post) => post.attributedTo))];
+    const ids = [...new Set(page.map((post) => post.apId))];
+    const actors = [
+      selectActorDisplayRows(db, "local", authors),
+      selectActorDisplayRows(db, "cached", authors),
+    ] as const;
+    const [local, cached, liked = [], bookmarked = [], reposted = []] =
+      viewerApId
+        ? await readPageDetails(db, [
+            ...actors,
+            selectViewerPostInteractionRows(db, "like", viewerApId, ids),
+            selectViewerPostInteractionRows(db, "bookmark", viewerApId, ids),
+            selectViewerPostInteractionRows(db, "announce", viewerApId, ids),
+          ] as const)
+        : await readPageDetails(db, actors);
 
-  const [authorMap, interactions] = await Promise.all([
-    batchGetAuthorInfo(db, authorApIds),
-    batchGetInteractionStatus(db, viewerApId, postApIds),
-  ]);
-
-  return posts.map((p) => formatPost(p, authorMap, interactions));
+    const authorMap = new Map<string, AuthorInfo>();
+    for (const actor of cached) authorMap.set(actor.apId, actor);
+    for (const actor of local) authorMap.set(actor.apId, actor);
+    const interactions = {
+      likedSet: new Set(liked.map((row) => row.objectApId)),
+      bookmarkedSet: new Set(bookmarked.map((row) => row.objectApId)),
+      repostedSet: new Set(reposted.map((row) => row.objectApId)),
+    };
+    for (const post of page)
+      result.push(formatPost(post, authorMap, interactions));
+  }
+  return result;
 }
