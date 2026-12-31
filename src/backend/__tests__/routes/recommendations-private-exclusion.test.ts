@@ -147,6 +147,72 @@ test("session-admitted recommendations keep public candidates and exclude privat
   expect(body.users.every((user) => user.mutual_count === 1)).toBe(true);
 });
 
+test("recommendations are not derived from accounts whose following list is owner-only", async () => {
+  const { db } = await createTestDb();
+  const viewer = await insertActor(db, "graph-viewer");
+  const openMid = await insertActor(db, "graph-open");
+  const lockedMid = await insertActor(db, "graph-locked", 1);
+  const staleMid = await insertActor(db, "graph-stale-cache");
+  const lockedRemote = "https://remote.example/users/locked";
+  const openRemote = "https://remote.example/users/open";
+  for (const [apId, locked] of [
+    [lockedRemote, true],
+    [openRemote, false],
+    // The local row is authoritative over a stale cached copy.
+    [lockedMid, false],
+    [staleMid, true],
+  ] as const) {
+    await db.insert(actorCache).values({
+      apId,
+      preferredUsername: "remote",
+      name: "Remote",
+      inbox: `${apId}/inbox`,
+      rawJson: JSON.stringify({
+        id: apId,
+        type: "Person",
+        manuallyApprovesFollowers: locked,
+      }),
+    });
+  }
+  const shared = await insertActor(db, "graph-shared");
+  const viaLocked = await insertActor(db, "graph-via-locked");
+  const viaLockedRemote = await insertActor(db, "graph-via-locked-remote");
+  const viaOpenRemote = await insertActor(db, "graph-via-open-remote");
+  const viaStale = await insertActor(db, "graph-via-stale");
+
+  for (const mid of [openMid, lockedMid, staleMid, lockedRemote, openRemote]) {
+    await follow(db, viewer, mid);
+  }
+  await follow(db, openMid, shared);
+  await follow(db, lockedMid, shared);
+  await follow(db, lockedRemote, shared);
+  await follow(db, lockedMid, viaLocked);
+  await follow(db, lockedRemote, viaLockedRemote);
+  await follow(db, openRemote, viaOpenRemote);
+  await follow(db, staleMid, viaStale);
+
+  const app = new Hono<{ Bindings: Env; Variables: Variables }>();
+  app.use("*", async (c, next) => {
+    c.set("db", db);
+    c.set("actor", viewerActor(viewer));
+    await admitSessionRequest(c, next);
+  });
+  app.route("/api/recommendations", recommendationsRoute);
+
+  const res = await app.fetch(
+    new Request(`${APP_URL}/api/recommendations/users`),
+    { APP_URL, DB_INSTANCE: db } as unknown as Env,
+  );
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as {
+    users: Array<{ ap_id: string; mutual_count: number }>;
+  };
+  // Neither the candidates nor the mutual count reveal a withheld edge.
+  expect(
+    Object.fromEntries(body.users.map((u) => [u.ap_id, u.mutual_count])),
+  ).toEqual({ [shared]: 1, [viaOpenRemote]: 1, [viaStale]: 1 });
+});
+
 test("recommendations exclude an actor on an operator-blocked domain", async () => {
   const db = await freshDb();
   const viewer = await insertActor(db, "blocked-viewer");

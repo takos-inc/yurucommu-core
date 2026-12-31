@@ -1,7 +1,8 @@
 import { and, count, desc, eq, sql } from "drizzle-orm";
-import { actorCache, actors, follows } from "../../db/index.ts";
+import { actors, follows } from "../../db/index.ts";
 import { parseLimit, parseOffset } from "../lib/ap-ids.ts";
 import { operatorActorNotBlockedSql } from "../lib/blocklist.ts";
+import { followListsOwnerOnlySql } from "../lib/follow-list-visibility.ts";
 import {
   type AppContext,
   formatActorSummary,
@@ -45,32 +46,17 @@ export async function listFollowRelation(
   // the profile); only the member list (the sensitive WHO) is withheld.
   const viewer = c.get("actor");
   const targetRow = await db
-    .select({ isPrivate: actors.isPrivate, deletedAt: actors.deletedAt })
+    .select({ deletedAt: actors.deletedAt })
     .from(actors)
     .where(eq(actors.apId, apId))
     .get();
   // A deleted account has no lists; its retained row is only signing material.
   if (targetRow && targetRow.deletedAt !== null)
     return c.json({ error: "Actor not found" }, 404);
-  // Local policy takes precedence; otherwise use the cached remote boolean.
-  // Project only the flag so the entire remote document is not transferred.
-  const remoteRow = targetRow
-    ? undefined
-    : await db
-        .select({
-          isPrivate: sql<number>`CASE
-            WHEN json_valid(${actorCache.rawJson})
-              THEN json_type(${actorCache.rawJson}, '$.manuallyApprovesFollowers') = 'true'
-            ELSE 0
-          END`,
-        })
-        .from(actorCache)
-        .where(eq(actorCache.apId, apId))
-        .get();
-  if (
-    (targetRow?.isPrivate || remoteRow?.isPrivate) &&
-    viewer?.ap_id !== apId
-  ) {
+  const visibility = await db.get<{ owner_only: number }>(
+    sql`SELECT ${followListsOwnerOnlySql(sql`${apId}`)} AS owner_only`,
+  );
+  if (visibility?.owner_only && viewer?.ap_id !== apId) {
     const total =
       (
         await db

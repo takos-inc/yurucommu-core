@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import type { Env, Variables } from "../types.ts";
 import { formatUsername } from "../lib/ap-ids.ts";
 import { operatorActorNotBlockedSql } from "../lib/blocklist.ts";
+import { followListsOwnerOnlySql } from "../lib/follow-list-visibility.ts";
 import { logger } from "../lib/logger.ts";
 import { batchLoadActorInfo } from "../lib/actor-display-info.ts";
 
@@ -26,9 +27,11 @@ recommendations.get("/users", async (c) => {
   try {
     // Hide deleted and private/locked local accounts, matching search and
     // other actor-discovery surfaces. Remote actor_cache candidates retain
-    // their existing scope. Keep explanations outside this raw SELECT so
-    // request admission can reject multiple SQL statements without parsing
-    // comment punctuation as SQL syntax.
+    // their existing scope. The intermediate account's following list is what
+    // the result is derived from, so an account whose lists are owner-only
+    // contributes neither candidates nor mutual counts. Keep explanations
+    // outside this raw SELECT so request admission can reject multiple SQL
+    // statements without parsing comment punctuation as SQL syntax.
     const candidates = await db.all<{ ap_id: string; mutual_count: number }>(
       sql`
         SELECT f2.following_ap_id AS ap_id, COUNT(DISTINCT f2.follower_ap_id) AS mutual_count
@@ -36,6 +39,7 @@ recommendations.get("/users", async (c) => {
         JOIN follows f2 ON f1.following_ap_id = f2.follower_ap_id AND f2.status = 'accepted'
         WHERE f1.follower_ap_id = ${myApId}
           AND f1.status = 'accepted'
+          AND NOT ${followListsOwnerOnlySql(sql.raw("f1.following_ap_id"))}
           AND f2.following_ap_id != ${myApId}
           AND f2.following_ap_id NOT IN (
             SELECT following_ap_id FROM follows
