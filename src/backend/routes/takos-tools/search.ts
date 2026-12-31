@@ -13,6 +13,7 @@ import { NO_AUDIENCE_PREDICATE } from "../../lib/community-visibility.ts";
 import { excludeModeratedActors } from "../../lib/feed-exclude.ts";
 import { operatorActorNotBlockedSql } from "../../lib/blocklist.ts";
 import { extractHashtags } from "../../lib/hashtags.ts";
+import { liveLocalActor } from "../../lib/live-local-actor.ts";
 import { postContentSearchPredicate } from "../../lib/post-content-search.ts";
 import {
   ACTOR_SUMMARY_COLUMNS,
@@ -74,11 +75,10 @@ async function searchUsers(c: ToolContext, input: Input) {
     })
     .from(actors)
     .where(
-      and(
+      liveLocalActor(
         // Exclude soft-deleted tombstones (matches the web /search/actors
         // notDeleted filter + the sibling searchPosts/getTrending handlers);
         // otherwise a scrubbed `deleted-<id>` tombstone can surface here.
-        isNull(actors.deletedAt),
         eq(actors.isPrivate, 0),
         operatorActorNotBlockedSql(sql`${actors.apId}`),
         or(
@@ -214,9 +214,8 @@ async function getUserProfile(
     })
     .from(actors)
     .where(
-      and(
+      liveLocalActor(
         eq(actors.preferredUsername, username),
-        isNull(actors.deletedAt),
         operatorActorNotBlockedSql(sql`${actors.apId}`),
       ),
     )

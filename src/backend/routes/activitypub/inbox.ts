@@ -2,8 +2,9 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import type { Env, Variables } from "../../types.ts";
 import { eq } from "drizzle-orm";
-import { actorCache, actors, type Database } from "../../../db/index.ts";
+import { actorCache, type Database } from "../../../db/index.ts";
 import { actorApId, communityApId, isLocal } from "../../lib/ap-ids.ts";
+import { liveLocalActorById } from "../../lib/live-local-actor.ts";
 import { isSafeRemoteUrl } from "../../lib/ssrf.ts";
 import { sha256Hex } from "../../lib/delivery/transformers.ts";
 import { getInstanceActor, loadFederatedCommunity } from "./query-helpers.ts";
@@ -787,7 +788,7 @@ ap.post("/ap/users/:username/inbox", async (c) => {
   const apId = actorApId(baseUrl, username);
 
   const recipient = await db.query.actors.findFirst({
-    where: eq(actors.apId, apId),
+    where: liveLocalActorById(apId),
   });
   if (!recipient) return c.json({ error: "Actor not found" }, 404);
 

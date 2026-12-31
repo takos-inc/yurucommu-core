@@ -45,10 +45,13 @@ export async function listFollowRelation(
   // the profile); only the member list (the sensitive WHO) is withheld.
   const viewer = c.get("actor");
   const targetRow = await db
-    .select({ isPrivate: actors.isPrivate })
+    .select({ isPrivate: actors.isPrivate, deletedAt: actors.deletedAt })
     .from(actors)
     .where(eq(actors.apId, apId))
     .get();
+  // A deleted account has no lists; its retained row is only signing material.
+  if (targetRow && targetRow.deletedAt !== null)
+    return c.json({ error: "Actor not found" }, 404);
   // Local policy takes precedence; otherwise use the cached remote boolean.
   // Project only the flag so the entire remote document is not transferred.
   const remoteRow = targetRow

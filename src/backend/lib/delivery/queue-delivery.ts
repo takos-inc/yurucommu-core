@@ -120,21 +120,25 @@ function buildErrorMessage(response: Response | null, error: unknown): string {
 async function resolveSigningActor(
   db: Database,
   actorApId: string,
-): Promise<{ apId: string; privateKeyPem: string } | null> {
+  activityType: string,
+): Promise<{ apId: string; privateKeyPem: string } | "deleted" | null> {
   // Check actors table. This MUST resolve tombstoned (soft-deleted) actors too:
   // when an account is deleted, the outbound Delete(actor) deliver_endpoint jobs
   // are snapshotted before teardown but drain afterwards, and the actor row is
   // tombstoned (deletedAt set) rather than hard-deleted precisely so its private
   // key survives for signing here. So this lookup deliberately does NOT filter
-  // on `deletedAt`.
+  // on `deletedAt`; instead a deleted account signs Deletes and nothing else.
   const actorRow = await db
     .select({
       apId: actors.apId,
       privateKeyPem: actors.privateKeyPem,
+      deletedAt: actors.deletedAt,
     })
     .from(actors)
     .where(eq(actors.apId, actorApId))
     .get();
+  if (actorRow && actorRow.deletedAt !== null && activityType !== "Delete")
+    return "deleted";
   if (actorRow?.privateKeyPem) {
     return { apId: actorRow.apId, privateKeyPem: actorRow.privateKeyPem };
   }
@@ -442,6 +446,7 @@ export async function processDeliverEndpoint(
       .select({
         rawJson: activities.rawJson,
         actorApId: activities.actorApId,
+        type: activities.type,
       })
       .from(activities)
       .where(eq(activities.apId, job.activityApId))
@@ -451,7 +456,15 @@ export async function processDeliverEndpoint(
       return;
     }
 
-    const sender = await resolveSigningActor(db, activity.actorApId);
+    const sender = await resolveSigningActor(
+      db,
+      activity.actorApId,
+      activity.type,
+    );
+    if (sender === "deleted") {
+      await failJob(db, job.id, "signing_actor_deleted", message, ownership);
+      return;
+    }
     if (!sender) {
       await failJob(db, job.id, "signing_actor_not_found", message, ownership);
       return;

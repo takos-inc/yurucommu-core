@@ -11,6 +11,7 @@ import {
   runBatch,
 } from "../../db/index.ts";
 import { activityApId, generateId, isLocal } from "../lib/ap-ids.ts";
+import { liveLocalActorById } from "../lib/live-local-actor.ts";
 import { isSafeRemoteUrl } from "../lib/ssrf.ts";
 import { enqueueDeliveryToActor } from "../lib/delivery/queue.ts";
 import { prepareDeliveryResolutionJobs } from "../lib/delivery/resolution-outbox.ts";
@@ -343,7 +344,7 @@ export async function handleLocalFollow(
   const target = await db
     .select({ isPrivate: actors.isPrivate })
     .from(actors)
-    .where(eq(actors.apId, targetApId))
+    .where(liveLocalActorById(targetApId))
     .get();
   if (!target) return c.json({ error: "Target actor not found" }, 404);
 

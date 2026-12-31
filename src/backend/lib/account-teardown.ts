@@ -70,6 +70,7 @@ import { chunkForInClause } from "./chunk.ts";
 import { snapshotAndEnqueueFollowerDeliveries } from "./delivery/queue-batching.ts";
 import { logger } from "./logger.ts";
 import { deleteActivitiesCascade } from "./activity-delete-cascade.ts";
+import { severAllFollowStatements } from "./actor-relationship-cleanup.ts";
 
 const log = logger.child({ component: "actors" });
 
@@ -334,57 +335,7 @@ export async function teardownActor(
   }
 
   // Reconcile counterparties' follower/following counts BEFORE dropping edges.
-  // Only ACCEPTED edges ever incremented a counter; gt(...,0) guards underflow.
-  // Keep both updates and the edge delete in one atomic batch. If a later
-  // teardown step fails, a retry sees either the original edge+counts or the
-  // fully removed edge+reconciled counts — never a half-applied decrement.
-  await (db as BatchDatabase).batch([
-    db
-      .update(actors)
-      .set({ followerCount: sql`${actors.followerCount} - 1` })
-      .where(
-        and(
-          inArray(
-            actors.apId,
-            db
-              .select({ id: follows.followingApId })
-              .from(follows)
-              .where(
-                and(
-                  eq(follows.followerApId, apId),
-                  eq(follows.status, "accepted"),
-                ),
-              ),
-          ),
-          gt(actors.followerCount, 0),
-        ),
-      ),
-    db
-      .update(actors)
-      .set({ followingCount: sql`${actors.followingCount} - 1` })
-      .where(
-        and(
-          inArray(
-            actors.apId,
-            db
-              .select({ id: follows.followerApId })
-              .from(follows)
-              .where(
-                and(
-                  eq(follows.followingApId, apId),
-                  eq(follows.status, "accepted"),
-                ),
-              ),
-          ),
-          gt(actors.followingCount, 0),
-        ),
-      ),
-    db
-      .delete(follows)
-      .where(
-        or(eq(follows.followerApId, apId), eq(follows.followingApId, apId)),
-      ),
-  ]);
+  await (db as BatchDatabase).batch(severAllFollowStatements(db, apId));
   await db
     .delete(blocks)
     .where(or(eq(blocks.blockerApId, apId), eq(blocks.blockedApId, apId)));

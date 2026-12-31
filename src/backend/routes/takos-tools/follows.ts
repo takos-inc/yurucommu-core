@@ -8,6 +8,7 @@
 import { and, eq, gt } from "drizzle-orm";
 import { sql } from "drizzle-orm";
 import { actors, follows } from "../../../db/index.ts";
+import { liveLocalActor } from "../../lib/live-local-actor.ts";
 import { actorIsBlockedBy } from "../../lib/post-visibility.ts";
 import { isUniqueConstraintError } from "../../lib/parse-helpers.ts";
 import {
@@ -41,7 +42,7 @@ export async function handleFollowUser(
   const target = await db
     .select()
     .from(actors)
-    .where(eq(actors.preferredUsername, username))
+    .where(liveLocalActor(eq(actors.preferredUsername, username)))
     .get();
   if (!target) return c.json(errNotFound("User"), 404);
 
@@ -127,7 +128,7 @@ export async function handleUnfollowUser(
   const target = await db
     .select()
     .from(actors)
-    .where(eq(actors.preferredUsername, username))
+    .where(liveLocalActor(eq(actors.preferredUsername, username)))
     .get();
   if (!target) return c.json(errNotFound("User"), 404);
 
@@ -205,7 +206,7 @@ export async function handleGetFollowList(
   const target = await db
     .select()
     .from(actors)
-    .where(eq(actors.preferredUsername, username))
+    .where(liveLocalActor(eq(actors.preferredUsername, username)))
     .get();
   if (!target) return c.json(errNotFound("User"), 404);
 

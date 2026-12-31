@@ -11,13 +11,13 @@ import {
   ne,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import {
   activities,
   actors,
   follows,
   inbox,
-  notDeleted,
   nowIso,
   objects,
   runBatch,
@@ -70,6 +70,7 @@ import { registerActorPersonalModerationRoutes } from "./actor-personal-moderati
 import { reapReplacedMediaUrl } from "../lib/object-delete-cascade.ts";
 import { hasForeignMediaReference } from "../lib/media-ownership.ts";
 import { safeUrlJoin } from "../lib/activitypub-helpers.ts";
+import { liveLocalActor } from "../lib/live-local-actor.ts";
 import { isActorBlockedStrict } from "../lib/blocklist.ts";
 import { encodeFeedCursor, feedCursorWhere } from "../lib/feed-cursor.ts";
 import {
@@ -143,7 +144,30 @@ const actorsRoute = new Hono<{ Bindings: Env; Variables: Variables }>();
 // Routes
 // ---------------------------------------------------------------------------
 
-// Get all local actors (cached 5 minutes)
+/**
+ * Accounts a viewer may discover in the local directory. A locked account is
+ * non-discoverable, as in actor search and recommendations; it stays listed for
+ * itself, for the accounts it can switch to or from, and for the followers it
+ * has accepted. An exact-id profile read is a separate contract.
+ */
+function discoverableLocalActor(viewerApId: string | undefined): SQL {
+  const open = eq(actors.isPrivate, 0);
+  if (viewerApId === undefined) return liveLocalActor(open);
+  return liveLocalActor(
+    or(
+      open,
+      eq(actors.apId, viewerApId),
+      eq(actors.ownerActorApId, viewerApId),
+      sql`EXISTS (SELECT 1 FROM ${actors} AS viewer WHERE viewer.ap_id = ${viewerApId}
+        AND viewer.owner_actor_ap_id IN (${actors.apId}, ${actors.ownerActorApId}))`,
+      sql`EXISTS (SELECT 1 FROM ${follows} WHERE ${follows.followerApId} = ${viewerApId}
+        AND ${follows.followingApId} = ${actors.apId} AND ${follows.status} = 'accepted')`,
+    ),
+  );
+}
+
+// Get local actors. Only the anonymous list is cached (5 minutes, shared):
+// withCache steps aside for a signed-in viewer, whose list is their own.
 actorsRoute.get(
   "/",
   withCache({
@@ -169,7 +193,7 @@ actorsRoute.get(
         createdAt: actors.createdAt,
       })
       .from(actors)
-      .where(notDeleted(actors))
+      .where(discoverableLocalActor(c.get("actor")?.ap_id))
       .orderBy(asc(actors.createdAt))
       .limit(limit)
       .offset(offset);

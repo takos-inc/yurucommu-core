@@ -4,6 +4,7 @@ import { actorApId } from "../lib/ap-ids.ts";
 import { generateKeyPair } from "../lib/ap-signing.ts";
 import { getClientCredentials } from "../lib/oauth-providers.ts";
 import type { Database } from "../../db/index.ts";
+import type { BatchDatabase, D1Statement } from "../../db/database.ts";
 import {
   and,
   count,
@@ -16,7 +17,6 @@ import {
   sql,
 } from "drizzle-orm";
 import {
-  activities,
   actors,
   notDeleted,
   nowIso,
@@ -46,7 +46,7 @@ import {
   OwnerClaimConflictError,
   OwnerStateConflictError,
 } from "../lib/errors.ts";
-import { activityDeleteCascadeStatements } from "../lib/activity-delete-cascade.ts";
+import { unregisteredActorRowDeleteStatements } from "../lib/actor-relationship-cleanup.ts";
 import {
   takosumiGrantIsAppOwner,
   type VerifiedTakosumiAppGrant,
@@ -263,10 +263,7 @@ export async function createActor(
       admissionGuard(revivalDb, guard, () => new OwnerClaimConflictError()),
     );
     await runBatch(guarded, [
-      ...activityDeleteCascadeStatements(
-        guarded,
-        and(eq(activities.actorApId, apId), eq(activities.type, "Delete"))!,
-      ),
+      ...unregisteredActorRowDeleteStatements(guarded, apId),
       guarded.delete(sessions).where(eq(sessions.memberId, apId)),
       guarded
         .update(actors)
@@ -343,32 +340,62 @@ export async function createActor(
     const values = Object.keys(getTableColumns(actors)).map(
       (key) => sql`${row[key as keyof typeof row]}`,
     );
-    const claimed = await db
-      .insert(actors)
-      .select(sql`select ${sql.join(values, sql`, `)} where ${noLiveOwner(db)}`)
-      .returning()
-      .get();
+    const claimed = await insertActorAndClearId(
+      db,
+      apId,
+      publicKeyPem,
+      db
+        .insert(actors)
+        .select(
+          sql`select ${sql.join(values, sql`, `)} where ${noLiveOwner(db)}`,
+        )
+        .returning(),
+    );
     if (!claimed) throw new OwnerClaimConflictError();
     return claimed;
   }
 
-  return await db
-    .insert(actors)
-    .values({
-      apId,
-      type: "Person",
-      preferredUsername: opts.username,
-      name: opts.name,
-      iconUrl: opts.iconUrl ?? null,
-      ...actorEndpoints(apId),
-      publicKeyPem,
-      privateKeyPem,
-      takosUserId: opts.takosUserId,
-      role: opts.role,
-      ownerActorApId: opts.ownerActorApId ?? null,
-    })
-    .returning()
-    .get();
+  const created = await insertActorAndClearId(
+    db,
+    apId,
+    publicKeyPem,
+    db
+      .insert(actors)
+      .values({
+        apId,
+        type: "Person",
+        preferredUsername: opts.username,
+        name: opts.name,
+        iconUrl: opts.iconUrl ?? null,
+        ...actorEndpoints(apId),
+        publicKeyPem,
+        privateKeyPem,
+        takosUserId: opts.takosUserId,
+        role: opts.role,
+        ownerActorApId: opts.ownerActorApId ?? null,
+      })
+      .returning(),
+  );
+  // An unconditional INSERT either returned its row or threw.
+  return created!;
+}
+
+/**
+ * Claim an AP id and drop whatever is still keyed by it, atomically. The reaper
+ * may already have removed the previous account's row, so a plain first INSERT
+ * can reuse an id just like a revival does.
+ */
+async function insertActorAndClearId(
+  db: Database,
+  apId: string,
+  publicKeyPem: string,
+  insert: unknown,
+): Promise<typeof actors.$inferSelect | undefined> {
+  const [rows] = (await (db as BatchDatabase).batch([
+    insert as D1Statement,
+    ...unregisteredActorRowDeleteStatements(db, apId, publicKeyPem),
+  ])) as [(typeof actors.$inferSelect)[]];
+  return rows[0];
 }
 
 function noLiveOwner(db: Database) {

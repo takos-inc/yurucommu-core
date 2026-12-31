@@ -10,6 +10,7 @@ import {
   type Database,
 } from "../../db/index.ts";
 import { activityApId, formatUsername, generateId, isLocal } from "./ap-ids.ts";
+import { liveLocalActor } from "./live-local-actor.ts";
 import { chunkForInClause } from "./chunk.ts";
 import { extractHashtags } from "./hashtags.ts";
 import { logger } from "./logger.ts";
@@ -105,7 +106,7 @@ async function resolveMentionActorRows(
                 preferredUsername: actors.preferredUsername,
               })
               .from(actors)
-              .where(inArray(actors.preferredUsername, chunk)),
+              .where(liveLocalActor(inArray(actors.preferredUsername, chunk))),
           ),
         ).then((rows) => rows.flat())
       : [],

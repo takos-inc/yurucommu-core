@@ -16,9 +16,8 @@
  */
 
 import { Hono } from "hono";
-import { eq } from "drizzle-orm";
 import type { Env, Variables } from "../../types.ts";
-import { actors } from "../../../db/index.ts";
+import { liveLocalActorById } from "../../lib/live-local-actor.ts";
 import { verifyHttpSignature } from "../../lib/ap-verify.ts";
 import {
   canonicalizeActivityPubActorId,
@@ -87,11 +86,10 @@ rtc.post("/ap/rtc/signal", async (c) => {
 
   // The recipient must be a local actor served by this instance.
   const local = await db.query.actors.findFirst({
-    where: eq(actors.apId, canonicalEnvelope.to),
-    columns: { apId: true, deletedAt: true },
+    where: liveLocalActorById(canonicalEnvelope.to),
+    columns: { apId: true },
   });
-  if (!local || local.deletedAt !== null)
-    return c.json({ error: "unknown_recipient" }, 404);
+  if (!local) return c.json({ error: "unknown_recipient" }, 404);
 
   // Never ring for a sender the local owner has blocked; drop silently.
   if (

@@ -26,3 +26,9 @@ separate full-handle `/api/search/remote` discovery/fetch contract is untouched.
 No new identity proof, network call, credential, schema or delivery is added.
 Cache freshness/trust/takeover and installed/live interoperability are separate
 qualification from these local source regressions.
+
+The local directory, `GET /api/actors`, applies the same non-discovery rule.
+Private accounts are absent from the anonymous list, which is the only one held
+in the shared cache. A signed-in viewer additionally sees itself, the accounts
+of its own owner/persona family, and private accounts that have accepted its
+follow. A pending follow, or an instance role alone, does not reveal one.

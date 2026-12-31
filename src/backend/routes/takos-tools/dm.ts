@@ -8,6 +8,7 @@
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { actors, blocks, objects } from "../../../db/index.ts";
 import { activityApId, generateId, objectApId } from "../../lib/ap-ids.ts";
+import { liveLocalActor } from "../../lib/live-local-actor.ts";
 import { localDmInboxStatements } from "../dm/local-inbox-statements.ts";
 import {
   dmWhereForActor,
@@ -57,7 +58,7 @@ export async function handleSendDm(
   const target = await db
     .select({ apId: actors.apId })
     .from(actors)
-    .where(eq(actors.preferredUsername, recipient))
+    .where(liveLocalActor(eq(actors.preferredUsername, recipient)))
     .get();
   if (!target) return c.json(errNotFound("Recipient"), 404);
 

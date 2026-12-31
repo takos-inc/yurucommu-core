@@ -51,6 +51,7 @@ import {
   boundInboundTagsJson,
 } from "../../posts/transformers.ts";
 import { isLocal } from "../../../lib/ap-ids.ts";
+import { liveLocalActor } from "../../../lib/live-local-actor.ts";
 import { isSafeRemoteUrl } from "../../../lib/ssrf.ts";
 import { getConversationId } from "../../../lib/dm-conversation-id.ts";
 import {
@@ -551,7 +552,7 @@ async function createInboundObject(
     const locals = await db
       .select({ apId: actors.apId })
       .from(actors)
-      .where(inArray(actors.apId, chunk));
+      .where(liveLocalActor(inArray(actors.apId, chunk)));
     for (const { apId } of locals) {
       if (
         (await actorSuppressesInteractionFrom(db, apId, actor)) ||

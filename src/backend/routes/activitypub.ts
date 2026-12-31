@@ -4,6 +4,7 @@ import { and, count, eq, sql } from "drizzle-orm";
 import type { Env, Variables } from "../types.ts";
 import { actors, objects as objectsTable } from "../../db/index.ts";
 import { notDeleted } from "../../db/index.ts";
+import { liveLocalActor, liveLocalActorById } from "../lib/live-local-actor.ts";
 import {
   actorApId,
   communityApId,
@@ -320,9 +321,8 @@ ap.get(
       // with different casing than stored (RFC 7033 local-parts are technically
       // case-sensitive but most fediverse software preserves typed casing), and a
       // case-sensitive `eq` would 404 it and break inbound discovery.
-      where: and(
+      where: liveLocalActor(
         sql`lower(${actors.preferredUsername}) = ${username.toLowerCase()}`,
-        notDeleted(actors),
       ),
       columns: { apId: true, preferredUsername: true },
     });
@@ -394,7 +394,7 @@ ap.get(
     const apId = actorApId(baseUrl, username);
 
     const actor = await db.query.actors.findFirst({
-      where: and(eq(actors.apId, apId), notDeleted(actors)),
+      where: liveLocalActorById(apId),
       columns: {
         apId: true,
         type: true,

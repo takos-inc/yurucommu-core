@@ -4,9 +4,8 @@
  * provisioning, and durable persistence are single-sourced.
  */
 
-import { eq } from "drizzle-orm";
 import type { Database } from "../../db/index.ts";
-import { actors } from "../../db/index.ts";
+import { liveLocalActorById } from "../lib/live-local-actor.ts";
 import type { EnvVars } from "../types.ts";
 import type { RtcSignalEnvelopeV1 } from "../../../packages/api/src/types/call.ts";
 import type { CallRecord } from "../lib/rtc/call-record.ts";
@@ -40,7 +39,7 @@ export function createCallHubPort(deps: CallHubPortDeps): HubPort {
   const loadSigner = async (): Promise<CallSigner> => {
     if (signer) return signer;
     const row = await deps.db.query.actors.findFirst({
-      where: eq(actors.apId, deps.localActorApId),
+      where: liveLocalActorById(deps.localActorApId),
       columns: { apId: true, privateKeyPem: true },
     });
     if (!row?.privateKeyPem) {

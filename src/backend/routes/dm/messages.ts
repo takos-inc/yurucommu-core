@@ -54,6 +54,7 @@ import {
   runRealtimeAfterResponse,
 } from "../../runtime/realtime-hub.ts";
 import { toApAttachments } from "../../lib/activitypub-helpers.ts";
+import { liveLocalActorById } from "../../lib/live-local-actor.ts";
 import { buildDmCreateActivity } from "./create-activity.ts";
 import { localDmInboxStatements } from "./local-inbox-statements.ts";
 import {
@@ -442,7 +443,8 @@ dm.post("/user/:encodedApId/messages", async (c) => {
   }
   const content = contentOrError;
 
-  // Verify other user exists (check both local actors and cached remote actors)
+  // Verify other user exists (check both local actors and cached remote actors).
+  // A cached copy of one of our own IRIs never stands in for a deleted account.
   const localActor = await db
     .select({
       apId: actors.apId,
@@ -450,20 +452,21 @@ dm.post("/user/:encodedApId/messages", async (c) => {
       preferredUsername: actors.preferredUsername,
     })
     .from(actors)
-    .where(eq(actors.apId, otherApId))
+    .where(liveLocalActorById(otherApId))
     .get();
 
-  const cachedActor = !localActor
-    ? await db
-        .select({
-          apId: actorCache.apId,
-          inbox: actorCache.inbox,
-          preferredUsername: actorCache.preferredUsername,
-        })
-        .from(actorCache)
-        .where(eq(actorCache.apId, otherApId))
-        .get()
-    : null;
+  const cachedActor =
+    !localActor && !isLocal(otherApId, baseUrl)
+      ? await db
+          .select({
+            apId: actorCache.apId,
+            inbox: actorCache.inbox,
+            preferredUsername: actorCache.preferredUsername,
+          })
+          .from(actorCache)
+          .where(eq(actorCache.apId, otherApId))
+          .get()
+      : null;
 
   const otherActor = localActor || cachedActor;
   if (!otherActor) return c.json({ error: "User not found" }, 404);

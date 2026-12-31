@@ -78,6 +78,29 @@ This source change provides no public mutation endpoint or automatic override
 for that operation. Operator authorization, backup/restore evidence, and proof
 of write quiescence remain separate requirements.
 
+## What the retained row is not
+
+After the final batch the `actors` row, its AP id and its signing key remain
+until the queued Delete has drained. The row is signing material, not an
+account. `src/backend/lib/live-local-actor.ts` holds the one predicate for "is
+this a local account"; every lookup that addresses, serves, relates to or signs
+for a local account uses it. A deleted account's inbox, collections, actor
+document and WebFinger answer 404, the shared inbox answers 422 for an activity
+that names only that account, and local follows and direct messages answer 404.
+
+The delivery worker still resolves the retained key, but only for `Delete`
+activities. Any other queued activity ends as `failed` /
+`signing_actor_deleted` without a request. Core serves no ActivityPub
+`Tombstone` document for an actor: peers verify the Delete with the key they
+already hold.
+
+An AP id is derived from the handle, so registering a freed handle reuses the
+id, whether the old row is still retained or already reaped. The batch that
+claims the id therefore removes follows in both directions (with counterparty
+counts), inbox and recipient rows, community invitations and join requests, and
+activities still keyed by it. Other accounts' blocks and mutes of the id stay.
+Text of old messages that names the id in `to`/`cc` is not rewritten.
+
 ## Evidence boundary
 
 Portable SQLite tests establish local ordering and rollback; native D1 tests

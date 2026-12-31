@@ -3,9 +3,10 @@ import type { Context } from "hono";
 import type { Env, Variables } from "../../types.ts";
 import type { Database } from "../../../db/index.ts";
 import { and, count, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
-import { actors, communityMembers, follows } from "../../../db/index.ts";
+import { communityMembers, follows } from "../../../db/index.ts";
 import { activityJson } from "../../lib/ap-response.ts";
 import { actorApId, communityApId, parseLimit } from "../../lib/ap-ids.ts";
+import { liveLocalActorById } from "../../lib/live-local-actor.ts";
 import { getInstanceActor, loadFederatedCommunity } from "./query-helpers.ts";
 import { readActivityPubObject } from "./object-read.ts";
 import {
@@ -290,7 +291,7 @@ ap.get("/ap/users/:username/outbox", async (c) => {
   const apId = actorApId(c.env.APP_URL, username);
 
   const actor = await db.query.actors.findFirst({
-    where: eq(actors.apId, apId),
+    where: liveLocalActorById(apId),
     columns: { apId: true, isPrivate: true },
   });
   if (!actor) return c.json({ error: "Actor not found" }, 404);
@@ -329,7 +330,7 @@ ap.get("/ap/users/:username/followers", async (c) => {
   const apId = actorApId(c.env.APP_URL, username);
 
   const actor = await db.query.actors.findFirst({
-    where: eq(actors.apId, apId),
+    where: liveLocalActorById(apId),
     columns: { apId: true, isPrivate: true },
   });
   if (!actor) return c.json({ error: "Actor not found" }, 404);
@@ -471,7 +472,7 @@ ap.get("/ap/users/:username/following", async (c) => {
   const apId = actorApId(c.env.APP_URL, username);
 
   const actor = await db.query.actors.findFirst({
-    where: eq(actors.apId, apId),
+    where: liveLocalActorById(apId),
     columns: { apId: true, isPrivate: true },
   });
   if (!actor) return c.json({ error: "Actor not found" }, 404);

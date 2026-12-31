@@ -9,6 +9,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Database } from "../../db/index.ts";
 import { actors, bookmarks, follows, likes } from "../../db/index.ts";
 import { formatUsername, parseLimit, safeJsonParse } from "../lib/ap-ids.ts";
+import { liveLocalActor } from "../lib/live-local-actor.ts";
 import { operatorActorNotBlockedSql } from "../lib/blocklist.ts";
 import { chunkForInClause } from "../lib/chunk.ts";
 
@@ -177,7 +178,7 @@ export async function fetchFollowList(
     const page = await db
       .select(ACTOR_SUMMARY_COLUMNS)
       .from(actors)
-      .where(inArray(actors.apId, chunk));
+      .where(liveLocalActor(inArray(actors.apId, chunk)));
     rows.push(...page);
   }
   return rows;

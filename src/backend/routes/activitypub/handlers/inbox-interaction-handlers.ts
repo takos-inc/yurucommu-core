@@ -27,6 +27,7 @@ import {
 } from "./inbox-shared-helpers.ts";
 import { fetchAndPersistAnnouncedNote } from "./inbox-content-handlers.ts";
 import { notDeleted } from "../../../../db/index.ts";
+import { liveLocalActor } from "../../../lib/live-local-actor.ts";
 import {
   actorSuppressesInteractionFrom,
   canViewerReadObjectFull,
@@ -460,7 +461,7 @@ export async function handleFlag(
         and(
           inArray(objects.apId, reportedIds),
           or(
-            sql`EXISTS (SELECT 1 FROM ${actors} WHERE ${actors.apId} = ${objects.attributedTo})`,
+            sql`EXISTS (SELECT 1 FROM ${actors} WHERE ${liveLocalActor(eq(actors.apId, objects.attributedTo))})`,
             sql`EXISTS (
               SELECT 1 FROM ${communities}
               WHERE ${communities.apId} = ${objects.communityApId}
@@ -472,7 +473,7 @@ export async function handleFlag(
     const actorTargets = await db
       .select({ apId: actors.apId })
       .from(actors)
-      .where(inArray(actors.apId, reportedIds));
+      .where(liveLocalActor(inArray(actors.apId, reportedIds)));
     const communityTargets = await db
       .select({ apId: communities.apId })
       .from(communities)

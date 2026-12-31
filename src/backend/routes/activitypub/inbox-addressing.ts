@@ -27,6 +27,10 @@ import type { Database } from "../../../db/index.ts";
 import { actors, follows, inChunks } from "../../../db/index.ts";
 import { isLocal } from "../../lib/ap-ids.ts";
 import {
+  liveLocalActor,
+  liveLocalActorById,
+} from "../../lib/live-local-actor.ts";
+import {
   getActivityObject,
   getActivityObjectId,
   typeIncludes,
@@ -165,7 +169,9 @@ async function resolveAddressedLocalActors(
   // Bounded by the shared 64-entry contract, but routed through inChunks so
   // the D1 parameter rule holds if that bound is ever raised.
   return await inChunks(localIris, (chunk) =>
-    db.query.actors.findMany({ where: inArray(actors.apId, [...chunk]) }),
+    db.query.actors.findMany({
+      where: liveLocalActor(inArray(actors.apId, [...chunk])),
+    }),
   );
 }
 
@@ -195,7 +201,9 @@ async function resolveLocalFollowers(
   if (localFollowerApIds.length === 0) return [];
 
   return await inChunks(localFollowerApIds, (chunk) =>
-    db.query.actors.findMany({ where: inArray(actors.apId, [...chunk]) }),
+    db.query.actors.findMany({
+      where: liveLocalActor(inArray(actors.apId, [...chunk])),
+    }),
   );
 }
 
@@ -251,7 +259,7 @@ export async function resolveAddressedRecipients(
  * object-actor-scoped activities (e.g. `Follow`) delivered to the SHARED inbox:
  * their recipient is the actor in `object`, not the followers of the sender, so
  * they must not go through the follower fan-out. Returns null when the object
- * is missing, remote, or not a known local actor.
+ * is missing, remote, or not a live local actor.
  */
 async function resolveLocalActorFromObject(
   database: InboundDatabaseAccess,
@@ -262,7 +270,7 @@ async function resolveLocalActorFromObject(
   if (!objectId || !isLocal(objectId, baseUrl)) return null;
   const db = database.getDb();
   const row = await db.query.actors.findFirst({
-    where: eq(actors.apId, objectId),
+    where: liveLocalActorById(objectId),
   });
   return row ?? null;
 }
@@ -274,7 +282,7 @@ async function findLocalActorByApId(
 ): Promise<ActorRow | null> {
   if (!isLocal(apId, baseUrl)) return null;
   const row = await database.getDb().query.actors.findFirst({
-    where: eq(actors.apId, apId),
+    where: liveLocalActorById(apId),
   });
   return row ?? null;
 }

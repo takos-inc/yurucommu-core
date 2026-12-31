@@ -1,11 +1,7 @@
-import { and, eq, sql } from "drizzle-orm";
-import {
-  actorCache,
-  actors,
-  notDeleted,
-  type Database,
-} from "../../db/index.ts";
+import { eq } from "drizzle-orm";
+import { actorCache, actors, type Database } from "../../db/index.ts";
 import { actorApId } from "./ap-ids.ts";
+import { liveLocalActorById } from "./live-local-actor.ts";
 import { isSameActivityPubActor } from "./activitypub-actor-identity.ts";
 
 // The cache has no unique (username, host) key. Bound the inspected set and
@@ -104,7 +100,7 @@ export async function actorExists(
     db
       .select({ apId: actors.apId })
       .from(actors)
-      .where(and(eq(actors.apId, apId), sql`${actors.deletedAt} IS NULL`))
+      .where(liveLocalActorById(apId))
       .get(),
     db
       .select({ apId: actorCache.apId })
@@ -139,7 +135,7 @@ export function selectLocalActorProfile(db: Database, apId: string) {
       // Exclude tombstoned local actors so a deleted handle is not served as a
       // live profile (consistent with the notDeleted filter used by the actor
       // list and federation-serving queries).
-      .where(and(eq(actors.apId, apId), notDeleted(actors)))
+      .where(liveLocalActorById(apId))
       .get()
   );
 }
