@@ -103,6 +103,63 @@ function isCookieLessNativeAuthRequest(
 }
 
 /**
+ * The origin policy for requests that spend the browser's session cookie:
+ * Origin (or Referer) must be APP_URL or a CSRF_ALLOWED_ORIGINS entry.
+ * Returns the 403 to send, or null when the request may proceed.
+ *
+ * csrfProtection applies it to state-changing methods. A WebSocket upgrade is
+ * a GET that CORS does not cover, so a route that lets the cookie authenticate
+ * one must apply it itself.
+ */
+export function rejectDisallowedOrigin(
+  c: Context<{ Bindings: Env; Variables: Variables }>,
+): Response | null {
+  const appUrl = c.env.APP_URL;
+  const allowedOrigins = buildAllowedOrigins(c.env);
+
+  const requestOrigin =
+    c.req.header("Origin") || getOrigin(c.req.header("Referer") ?? null);
+  if (!requestOrigin) {
+    log.warn("CSRF check failed: missing origin", {
+      event: "csrf.check.missing_origin",
+      method: c.req.method,
+      path: c.req.path,
+    });
+    return c.json(
+      { error: "CSRF validation failed: missing Origin header" },
+      403,
+    );
+  }
+
+  if (!allowedOrigins.has(requestOrigin)) {
+    const ro = (() => {
+      try {
+        return new URL(requestOrigin).hostname;
+      } catch {
+        return null;
+      }
+    })();
+    if (
+      isDevLocalhost(appUrl) &&
+      ro &&
+      (ro === "localhost" || ro === "127.0.0.1" || ro === "[::1]")
+    ) {
+      return null;
+    }
+    log.warn("CSRF check failed: origin mismatch", {
+      event: "csrf.check.origin_mismatch",
+      method: c.req.method,
+      path: c.req.path,
+      allowedOrigins: [...allowedOrigins],
+      requestOrigin,
+    });
+    return c.json({ error: "CSRF validation failed" }, 403);
+  }
+
+  return null;
+}
+
+/**
  * CSRF protection middleware.
  * Validates Origin/Referer for state-changing requests as defense-in-depth
  * alongside SameSite=Lax cookies.
@@ -117,48 +174,6 @@ export function csrfProtection() {
     if (isBearerApiRequest(c)) return next();
     if (isCookieLessNativeAuthRequest(c)) return next();
 
-    const appUrl = c.env.APP_URL;
-    const allowedOrigins = buildAllowedOrigins(c.env);
-
-    const requestOrigin =
-      c.req.header("Origin") || getOrigin(c.req.header("Referer") ?? null);
-    if (!requestOrigin) {
-      log.warn("CSRF check failed: missing origin", {
-        event: "csrf.check.missing_origin",
-        method: c.req.method,
-        path: c.req.path,
-      });
-      return c.json(
-        { error: "CSRF validation failed: missing Origin header" },
-        403,
-      );
-    }
-
-    if (!allowedOrigins.has(requestOrigin)) {
-      const ro = (() => {
-        try {
-          return new URL(requestOrigin).hostname;
-        } catch {
-          return null;
-        }
-      })();
-      if (
-        isDevLocalhost(appUrl) &&
-        ro &&
-        (ro === "localhost" || ro === "127.0.0.1" || ro === "[::1]")
-      ) {
-        return next();
-      }
-      log.warn("CSRF check failed: origin mismatch", {
-        event: "csrf.check.origin_mismatch",
-        method: c.req.method,
-        path: c.req.path,
-        allowedOrigins: [...allowedOrigins],
-        requestOrigin,
-      });
-      return c.json({ error: "CSRF validation failed" }, 403);
-    }
-
-    return next();
+    return rejectDisallowedOrigin(c) ?? next();
   };
 }

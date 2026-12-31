@@ -119,7 +119,7 @@ Envelope: `{ id: number, type: string, data: object }`.
   - Typing route: emits `talk.typing` to peer DO.
   - Read receipt (`markDMAsRead`): emits `talk.read` to peer DO.
   - Post-response `waitUntil` (`index.ts`) and queue consumer tail (`lib/delivery/queue-consumer.ts`): sweeps newly queued notification jobs and emits `notification.new` + `unread` to recipient DOs.
-- **Auth**: `POST /api/realtime/ticket` (authenticated via cookie or Bearer) mints a short-lived one-time ticket stored as a SHA-256 hash in the user's DO; `GET /api/realtime/socket` validates and consumes it inside the DO so raw session IDs never appear in URLs and cross-origin clients work without cookies.
+- **Auth**: `POST /api/realtime/ticket` (authenticated via cookie or Bearer) mints a short-lived one-time ticket stored as a SHA-256 hash in the user's DO; `GET /api/realtime/socket` validates and consumes it inside the DO so raw session IDs never appear in URLs and cross-origin clients work without cookies. An upgrade authenticated by the session cookie instead of a ticket must come from `APP_URL` or a `CSRF_ALLOWED_ORIGINS` entry, the same policy as state-changing requests.
 - **Bindings**: `Env.REALTIME_STREAM?: DurableObjectNamespace` in `src/backend/types.ts`; `RealtimeStreamDO` re-exported from `src/backend/public.ts`.
 
 ---

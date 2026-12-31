@@ -9,7 +9,8 @@
  * Two upgrade auth paths, both terminating in the worker BEFORE the DO is
  * reached (the DO binding is the trust boundary):
  *   - session: the same-origin browser sends its session cookie; the /api/*
- *     middleware resolved the actor already.
+ *     middleware resolved the actor already. The cookie is ambient, so the
+ *     request must also pass the Origin policy state-changing requests use.
  *   - ticket: a cross-origin or bearer-auth client (the browser WebSocket API
  *     cannot set an Authorization header) first POSTs /ticket over the normal
  *     authenticated fetch path, then connects with ?actor=&ticket=. The ticket
@@ -19,6 +20,8 @@
  */
 
 import { Hono } from "hono";
+import { cookieSessionCredential } from "../../lib/session-actor.ts";
+import { rejectDisallowedOrigin } from "../../middleware/csrf.ts";
 import type { Env, Variables } from "../../types.ts";
 import {
   getRealtimeHub,
@@ -55,21 +58,30 @@ realtime.get("/socket", async (c) => {
   }
   const hub = getRealtimeHub(c.env);
 
-  const sessionActor = c.get("actor");
-  if (sessionActor) {
-    const sessionKey = c.get("sessionKey");
-    const sessionExpiresAt = c.get("sessionExpiresAt");
-    if (!sessionKey || !sessionExpiresAt) {
-      return c.json({ error: "unauthorized" }, 401);
-    }
-    return hub.upgrade(c.req.raw, sessionActor.ap_id, "session", undefined, {
-      sessionKey,
-      sessionExpiresAt,
-    });
-  }
-
   const actorParam = c.req.query("actor")?.trim();
   const ticket = c.req.query("ticket")?.trim();
+
+  const sessionActor = c.get("actor");
+  if (sessionActor) {
+    const rejection = cookieSessionCredential(c)
+      ? rejectDisallowedOrigin(c)
+      : null;
+    if (!rejection) {
+      const sessionKey = c.get("sessionKey");
+      const sessionExpiresAt = c.get("sessionExpiresAt");
+      if (!sessionKey || !sessionExpiresAt) {
+        return c.json({ error: "unauthorized" }, 401);
+      }
+      return hub.upgrade(c.req.raw, sessionActor.ap_id, "session", undefined, {
+        sessionKey,
+        sessionExpiresAt,
+      });
+    }
+    // Without a ticket the cookie was the only credential. With one, the
+    // cookie is ignored and the ticket alone decides below.
+    if (!actorParam || !ticket) return rejection;
+  }
+
   if (actorParam && ticket) {
     // The actor param only selects WHICH stream DO verifies the ticket; a
     // forged actor value fails inside that DO (it never minted the ticket).

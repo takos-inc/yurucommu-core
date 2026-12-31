@@ -62,6 +62,13 @@ export async function extractActorFromSession(
   c.set("sessionExpiresAt", session.expiresAt);
 }
 
+/** The session credential a browser attaches by itself, if there is one. */
+export function cookieSessionCredential(
+  c: Context<{ Bindings: Env; Variables: Variables }>,
+): string | undefined {
+  return getCookie(c, "session")?.trim() || undefined;
+}
+
 /**
  * Resolve the host-owned session credential used by browser and native clients.
  * Cookie auth wins when both are present so adding an Authorization header to a
@@ -70,7 +77,7 @@ export async function extractActorFromSession(
 export function rawSessionCredential(
   c: Context<{ Bindings: Env; Variables: Variables }>,
 ): string | undefined {
-  const cookie = getCookie(c, "session")?.trim();
+  const cookie = cookieSessionCredential(c);
   if (cookie) return cookie;
   const authorization = c.req.header("Authorization")?.trim();
   const match = authorization?.match(/^Bearer\s+([^\s]+)$/i);
