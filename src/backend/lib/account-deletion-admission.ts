@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, SQL, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import {
   actors,
@@ -109,22 +109,33 @@ export async function assertActorNotReserved(db: Database, apId: string) {
     throw new AccountDeletionConflictError();
 }
 
-/** Build an aborting assertion and remove its marker in the same atomic batch. */
+/**
+ * Build an aborting assertion and remove its marker in the same atomic batch.
+ *
+ * Every predicate must hold. Each one gets its own row, because D1 refuses an
+ * expression deeper than 100 levels and the subqueries of a joined condition
+ * add up. Pass independent conditions as a list instead of joining them.
+ */
 export function admissionGuard(
   db: Database,
-  predicate: SQL,
+  predicate: SQL | readonly [SQL, ...SQL[]],
   conflict?: () => Error,
 ) {
-  const id = crypto.randomUUID();
+  const predicates: readonly SQL[] =
+    predicate instanceof SQL ? [predicate] : predicate;
+  const markers = predicates.map((condition) => ({
+    id: crypto.randomUUID(),
+    witness: sql<number>`(SELECT 1 WHERE ${condition})`,
+    operationId: null,
+  }));
   return {
-    before: db.insert(actorWriteAssertions).values({
-      id,
-      witness: sql`(SELECT 1 WHERE ${predicate})`,
-      operationId: null,
-    }) as D1Statement,
-    after: db
-      .delete(actorWriteAssertions)
-      .where(eq(actorWriteAssertions.id, id)) as D1Statement,
+    before: db.insert(actorWriteAssertions).values(markers) as D1Statement,
+    after: db.delete(actorWriteAssertions).where(
+      inArray(
+        actorWriteAssertions.id,
+        markers.map(({ id }) => id),
+      ),
+    ) as D1Statement,
     onError: (error: unknown) =>
       isAccountDeletionWriteConflict(error)
         ? (conflict?.() ?? new AccountDeletionConflictError())

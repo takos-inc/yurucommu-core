@@ -101,7 +101,7 @@ test("object projection and applied head commit together and do not make an old 
       content: "Second",
     });
     const window = await loadInboundNoteUpdateWindow(db, ACTOR, OBJECT);
-    const guarded = guardInboundNoteUpdateWindow(db, window, absent);
+    const guarded = guardInboundNoteUpdateWindow(db, window, [absent]);
     await runBatch(guarded, [
       guarded.insert(objects).values({
         apId: OBJECT,
@@ -141,7 +141,7 @@ test("a newer admitted event atomically rejects stale first exposure without adv
     await admitInboundNoteUpdate(db, ACTOR, OBJECT, "second", {
       content: "New",
     });
-    const stale = guardInboundNoteUpdateWindow(db, old, absent);
+    const stale = guardInboundNoteUpdateWindow(db, old, [absent]);
     await expect(
       runBatch(stale, [
         stale.insert(objects).values({
@@ -162,7 +162,7 @@ test("a newer admitted event atomically rejects stale first exposure without adv
     ).not.toBeNull();
     const current = await loadInboundNoteUpdateWindow(db, ACTOR, OBJECT);
     expect(current.events).toHaveLength(2);
-    const guarded = guardInboundNoteUpdateWindow(db, current, absent);
+    const guarded = guardInboundNoteUpdateWindow(db, current, [absent]);
     await runBatch(guarded, [
       guarded.insert(objects).values({
         apId: OBJECT,
@@ -188,7 +188,7 @@ test("real projection SQL failure leaves the complete pending window retryable",
     await client.execute(
       "CREATE TRIGGER reject_ordered_materialization BEFORE INSERT ON objects BEGIN SELECT RAISE(ABORT, 'real ordered SQL failure'); END",
     );
-    const guarded = guardInboundNoteUpdateWindow(db, window, absent);
+    const guarded = guardInboundNoteUpdateWindow(db, window, [absent]);
     await expect(
       runBatch(guarded, [
         guarded.insert(objects).values({
@@ -246,7 +246,7 @@ test("pending capacity rejects only new input and becomes available after a real
       }),
     ).not.toBeNull();
     const window = await loadInboundNoteUpdateWindow(db, ACTOR, OBJECT);
-    const guarded = guardInboundNoteUpdateWindow(db, window, absent);
+    const guarded = guardInboundNoteUpdateWindow(db, window, [absent]);
     await runBatch(guarded, [
       guarded.insert(objects).values({
         apId: OBJECT,
@@ -284,7 +284,7 @@ test("terminal Delete blocks both further admission and an already planned proje
         content: "Late",
       }),
     ).toBeNull();
-    const guarded = guardInboundNoteUpdateWindow(db, window, absent);
+    const guarded = guardInboundNoteUpdateWindow(db, window, [absent]);
     await expect(
       runBatch(guarded, [
         guarded.insert(objects).values({

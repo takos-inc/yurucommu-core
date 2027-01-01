@@ -69,3 +69,28 @@ test("compound SELECT chains use D1's five-term ceiling", () => {
     assertD1Statement("SELECT 'UNION SELECT UNION SELECT'", []),
   ).not.toThrow();
 });
+
+test("expressions use D1's depth of 100, added up across subqueries", () => {
+  const conditions = (count: number) =>
+    Array.from({ length: count }, () => "1").join(" AND ");
+
+  expect(() =>
+    assertD1Statement(`SELECT ${conditions(100)}`, []),
+  ).not.toThrow();
+  expect(() => assertD1Statement(`SELECT ${conditions(101)}`, [])).toThrow(
+    /Expression tree is too large/,
+  );
+  // A subquery counts for itself and again for the expression that holds it.
+  expect(() =>
+    assertD1Statement(`SELECT 1 WHERE ${conditions(60)}`, []),
+  ).not.toThrow();
+  expect(() =>
+    assertD1Statement(`SELECT (SELECT 1 WHERE ${conditions(60)})`, []),
+  ).toThrow(/Expression tree is too large/);
+});
+
+test("a statement for tables of its own is still accepted", () => {
+  expect(() =>
+    assertD1Statement("SELECT own FROM a_table_of_one_test", []),
+  ).not.toThrow();
+});

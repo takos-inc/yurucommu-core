@@ -472,15 +472,31 @@ export async function commitNoteProjection(
   ) {
     throw new Error("Note projection identity mismatch");
   }
-  const admission = sql`${inboundCommunityAdmissionsSql(after.communityAdmissions ?? [], window.actor)}
-    AND ${inboundNoteParentAdmissionSql(after.parentAdmission, after.inReplyTo, window.actor)}
-    AND ${after.ownerSuppressionChecked ? personalActorNotSuppressedSql(sql`${window.actor}`) : sql`1`}
-    AND ${after.recipientSuppressionOwner ? personalActorNotSuppressedSql(sql`${window.actor}`, sql`${after.recipientSuppressionOwner}`) : sql`1`}`;
-  const guarded = guardInboundNoteUpdateWindow(
-    db,
-    window,
-    sql`(${noteProjectionSourceSql(before, after.apId)}) AND (${admission})`,
-  );
+  const admission = [
+    ...(after.communityAdmissions?.length
+      ? [inboundCommunityAdmissionsSql(after.communityAdmissions, window.actor)]
+      : []),
+    ...inboundNoteParentAdmissionSql(
+      after.parentAdmission,
+      after.inReplyTo,
+      window.actor,
+    ),
+    ...(after.ownerSuppressionChecked
+      ? [personalActorNotSuppressedSql(sql`${window.actor}`)]
+      : []),
+    ...(after.recipientSuppressionOwner
+      ? [
+          personalActorNotSuppressedSql(
+            sql`${window.actor}`,
+            sql`${after.recipientSuppressionOwner}`,
+          ),
+        ]
+      : []),
+  ];
+  const guarded = guardInboundNoteUpdateWindow(db, window, [
+    noteProjectionSourceSql(before, after.apId),
+    ...admission,
+  ]);
   const values = {
     type: after.type,
     attributedTo: after.attributedTo,
@@ -552,11 +568,10 @@ export async function commitNoteProjection(
       creator !== undefined ? creator : window.creationActivityId,
   };
   return {
-    db: guardInboundNoteUpdateWindow(
-      db,
-      committedWindow,
-      sql`(${noteProjectionSourceSql(after, after.apId)}) AND (${admission})`,
-    ),
+    db: guardInboundNoteUpdateWindow(db, committedWindow, [
+      noteProjectionSourceSql(after, after.apId),
+      ...admission,
+    ]),
     projection: after,
     window: committedWindow,
     created: before === null,

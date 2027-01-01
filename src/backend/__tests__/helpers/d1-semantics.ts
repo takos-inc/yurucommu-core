@@ -18,13 +18,20 @@
  *      `batch()` is atomic there.
  *   5. libsql accepts large compound SELECTs; D1 caps each UNION / INTERSECT /
  *      EXCEPT chain at five SELECT terms.
+ *   6. libsql accepts deeply nested expressions; D1 caps the depth at 100
+ *      ("Expression tree is too large"). Nested subqueries add up, so only
+ *      SQLite itself can measure it: every statement is also prepared on a
+ *      SQLite that has D1's limits.
  *
- * `createTestDb()` reproduces all five so a violation fails the test instead of
+ * `createTestDb()` reproduces all six so a violation fails the test instead of
  * shipping. Tests must not call `createClient(`/`drizzle(` directly; a root
  * gate enforces that this helper is the only constructor.
  */
 
+import { readdirSync, readFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+
 import { createClient, type Client, type InArgs } from "@libsql/client";
 import { drizzle } from "drizzle-orm/libsql";
 
@@ -41,6 +48,18 @@ export const D1_MAX_LIKE_COMPLEXITY = 50;
 
 /** Maximum SELECT terms in one D1 compound-select chain (measured on workerd). */
 export const D1_MAX_COMPOUND_SELECT_TERMS = 5;
+
+/** What workerd sets on a D1 connection (src/workerd/util/sqlite-policy.h). */
+const D1_CONNECTION_LIMITS = {
+  sqlLength: 100_000,
+  column: 100,
+  exprDepth: 100,
+  compoundSelect: D1_MAX_COMPOUND_SELECT_TERMS,
+  vdbeOp: 250_000,
+  functionArg: 127,
+  variableNumber: D1_MAX_BOUND_PARAMS,
+  triggerDepth: 10,
+} as const;
 
 const TRANSACTION_CONTROL_RE = /^\s*(BEGIN|COMMIT|SAVEPOINT|ROLLBACK|END)\b/i;
 const FOREIGN_KEYS_OFF_RE = /PRAGMA\s+foreign_keys\s*=\s*(OFF|0|false)/i;
@@ -96,6 +115,14 @@ export function assertD1Statement(
       `D1_ERROR: too many terms in compound SELECT (${compoundTerms} > ` +
         `${D1_MAX_COMPOUND_SELECT_TERMS}). Split the UNION / INTERSECT / ` +
         `EXCEPT chain into separate bounded queries.`,
+    );
+  }
+
+  const refusal = d1LimitRefusal(sql);
+  if (refusal !== null) {
+    throw new Error(
+      `D1_ERROR: ${refusal}: SQLITE_ERROR. D1 refuses to prepare this ` +
+        `statement.\n  ${sql.slice(0, 400)}`,
     );
   }
 
@@ -299,6 +326,48 @@ function skipLineComment(text: string, start: number): number {
 function skipBlockComment(text: string, start: number): number {
   const close = text.indexOf("*/", start);
   return close < 0 ? text.length : close + 2;
+}
+
+/** One schema-only database per process, shared by every test file. */
+type LimitProbe = {
+  readonly database: DatabaseSync;
+  readonly refusals: Map<string, string | null>;
+};
+const LIMIT_PROBE = Symbol.for("yurucommu-core.test.d1-limit-probe");
+
+function limitProbe(): LimitProbe {
+  const shared = globalThis as { [LIMIT_PROBE]?: LimitProbe };
+  if (shared[LIMIT_PROBE]) return shared[LIMIT_PROBE];
+  // Node and Bun accept `limits`; the installed type package does not know it.
+  const options = { limits: D1_CONNECTION_LIMITS } as object;
+  const database = new DatabaseSync(":memory:", options);
+  for (const file of readdirSync(MIGRATIONS_DIR).sort()) {
+    if (!file.endsWith(".sql")) continue;
+    database.exec(
+      stripPragmasNotHonouredByD1(
+        readFileSync(new URL(file, MIGRATIONS_DIR), "utf8"),
+      ),
+    );
+  }
+  return (shared[LIMIT_PROBE] = { database, refusals: new Map() });
+}
+
+/** What SQLite with D1's limits says against preparing this statement. */
+export function d1LimitRefusal(sql: string): string | null {
+  const { database, refusals } = limitProbe();
+  const known = refusals.get(sql);
+  if (known !== undefined) return known;
+  let refusal: string | null = null;
+  try {
+    database.prepare(sql);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // A test may use its own tables, which this schema does not have.
+    if (/\btoo (?:many|large|long|big|complex)\b/iu.test(message))
+      refusal = message;
+  }
+  refusals.set(sql, refusal);
+  return refusal;
 }
 
 function argsToArray(args: InArgs | undefined): readonly unknown[] {

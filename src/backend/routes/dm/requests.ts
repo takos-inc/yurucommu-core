@@ -10,7 +10,6 @@ import {
   inArray,
   isNotNull,
   not,
-  or,
   sql,
 } from "drizzle-orm";
 import {
@@ -271,20 +270,19 @@ requests.on(
                 senderMessageWhere(),
                 sql`${objects.isLocal} = 0`,
                 sql`NOT ${otherRecipientExists}`,
-                or(
-                  ...plan.objects.map((obj) =>
-                    and(
-                      eq(objects.apId, obj.apId),
-                      eq(objects.attachmentsJson, obj.attachmentsJson),
-                    ),
+                // One OR per object would nest deeper than D1 allows.
+                sql`(${objects.apId}, ${objects.attachmentsJson}) IN (VALUES ${sql.join(
+                  plan.objects.map(
+                    (obj) => sql`(${obj.apId}, ${obj.attachmentsJson})`,
                   ),
-                ),
+                  sql`, `,
+                )})`,
               ),
             );
           const guarded = createGuardedDatabase(db, () =>
             admissionGuard(
               db,
-              and(pending, sql`(${unchanged})=${deletableApIds.length}`)!,
+              [pending, sql`(${unchanged})=${deletableApIds.length}`],
               () => new RequestChangedError(),
             ),
           );

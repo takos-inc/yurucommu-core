@@ -63,13 +63,14 @@ export async function readInboundNoteParent(
   };
 }
 
-/** Absence, reach and all current authority dependencies share the child batch. */
+/** Absence, reach and all current authority dependencies share the child batch.
+ * Every returned condition must hold. */
 export function inboundNoteParentAdmissionSql(
   admission: InboundNoteParentAdmission | undefined,
   parentId: string | null,
   actor: string,
-): SQL {
-  if (!admission) return sql`1`;
+): SQL[] {
+  if (!admission) return [];
   if (
     admission.objectId !== parentId ||
     !isSameActivityPubActor(admission.actor, actor) ||
@@ -80,8 +81,19 @@ export function inboundNoteParentAdmissionSql(
     throw new Error("Parent read admission identity mismatch");
   }
   if (!admission.read)
-    return sql`NOT EXISTS (SELECT 1 FROM ${objects} WHERE ${objects.apId} = ${parentId})`;
-  return sql`(${postReadAdmissionSql(admission.read)})
-    AND EXISTS (SELECT 1 FROM ${objects} WHERE ${objects.apId} = ${parentId} AND ${objects.deletedAt} IS NULL)
-    AND ${admission.localOwner ? personalActorNotSuppressedSql(sql`${actor}`, sql`${admission.localOwner}`) : sql`1`}`;
+    return [
+      sql`NOT EXISTS (SELECT 1 FROM ${objects} WHERE ${objects.apId} = ${parentId})`,
+    ];
+  const conditions = [
+    postReadAdmissionSql(admission.read),
+    sql`EXISTS (SELECT 1 FROM ${objects} WHERE ${objects.apId} = ${parentId} AND ${objects.deletedAt} IS NULL)`,
+  ];
+  if (admission.localOwner)
+    conditions.push(
+      personalActorNotSuppressedSql(
+        sql`${actor}`,
+        sql`${admission.localOwner}`,
+      ),
+    );
+  return conditions;
 }

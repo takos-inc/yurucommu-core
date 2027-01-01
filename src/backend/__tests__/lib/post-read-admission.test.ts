@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import {
   actors,
   blockedActors,
@@ -17,7 +17,7 @@ import {
   readInboundNoteParent,
   inboundNoteParentAdmissionSql,
 } from "../../routes/activitypub/handlers/inbound-note-parent-admission.ts";
-import { createTestDb } from "../helpers/d1-semantics.ts";
+import { createTestDb, type TestDb } from "../helpers/d1-semantics.ts";
 
 const HOST = "https://yuru.test",
   OWNER = HOST + "/ap/users/owner",
@@ -25,6 +25,15 @@ const HOST = "https://yuru.test",
 const PARENT = HOST + "/ap/objects/parent",
   ROOM = HOST + "/ap/groups/room";
 const PUBLIC = "https://www.w3.org/ns/activitystreams#Public";
+
+/** 1 when every condition holds, as the write guard requires. */
+async function allHold(db: TestDb["db"], conditions: SQL[]): Promise<number> {
+  for (const condition of conditions) {
+    const row = await db.get(sql`SELECT (${condition}) AS allowed`);
+    if ((row as { allowed: number }).allowed !== 1) return 0;
+  }
+  return 1;
+}
 
 async function fixture() {
   const f = await createTestDb();
@@ -70,12 +79,8 @@ async function fixture() {
       throw new Error("Actual canonical read rejected the fixture");
     expect(result.admission).toBeDefined();
     const admission = result.admission;
-    return async () => {
-      const row = await f.db.get(
-        sql`SELECT (${inboundNoteParentAdmissionSql(admission, PARENT, viewer)}) AS allowed`,
-      );
-      return (row as { allowed: number }).allowed;
-    };
+    return () =>
+      allHold(f.db, inboundNoteParentAdmissionSql(admission, PARENT, viewer));
   }
   return { ...f, room, capture };
 }
@@ -204,12 +209,11 @@ test("an absent parent becoming private invalidates its actual absence receipt",
     const result = await readInboundNoteParent(f.db, PARENT, VIEWER, HOST);
     expect(result.allowed).toBe(true);
     if (!result.allowed) throw new Error("missing parent denied");
-    const allowed = async () =>
-      (
-        (await f.db.get(
-          sql`SELECT (${inboundNoteParentAdmissionSql(result.admission, PARENT, VIEWER)}) AS allowed`,
-        )) as { allowed: number }
-      ).allowed;
+    const allowed = () =>
+      allHold(
+        f.db,
+        inboundNoteParentAdmissionSql(result.admission, PARENT, VIEWER),
+      );
     expect(await allowed()).toBe(1);
     await f.db.insert(objects).values({
       apId: PARENT,

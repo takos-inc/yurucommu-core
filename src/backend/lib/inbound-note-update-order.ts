@@ -167,7 +167,7 @@ export async function loadInboundNoteUpdateWindow(
 export function guardInboundNoteUpdateWindow(
   db: Database,
   window: NoteUpdateWindow,
-  sourcePredicate: SQL,
+  sourcePredicates: readonly SQL[],
 ): Database {
   const { actor, objectId, applied, latest } = window;
   const unchanged = sql`COALESCE((SELECT ${inboundNoteUpdateHeads.appliedSequence} FROM ${inboundNoteUpdateHeads}
@@ -179,7 +179,11 @@ export function guardInboundNoteUpdateWindow(
   return createGuardedDatabase(db, () =>
     admissionGuard(
       db,
-      sql`(${sourcePredicate}) AND ${unchanged} AND ${inboundObjectNotDeletedSql(objectId, actor)}`,
+      [
+        unchanged,
+        inboundObjectNotDeletedSql(objectId, actor),
+        ...sourcePredicates,
+      ],
       () => new InboundNoteUpdateConflict(),
     ),
   );
