@@ -68,6 +68,8 @@ import { activityApId, generateId } from "../lib/ap-ids.ts";
 import { claimedMediaDeletionKeys } from "./media-deletion-claims.ts";
 import { chunkForInClause } from "./chunk.ts";
 import { snapshotAndEnqueueFollowerDeliveries } from "./delivery/queue-batching.ts";
+import { AccountDeletionConflictError } from "./errors.ts";
+import { hostedAccountPrefix } from "./hosted-apps.ts";
 import { logger } from "./logger.ts";
 import { deleteActivitiesCascade } from "./activity-delete-cascade.ts";
 import { severAllFollowStatements } from "./actor-relationship-cleanup.ts";
@@ -155,6 +157,58 @@ export async function purgeActorMediaUploads(
     });
     throw err;
   }
+}
+
+// Some stores delete one key per request, and one Worker run may make a limited
+// number of requests. An account with more files needs more than one run.
+const HOSTED_FILES_PER_PAGE = 100;
+const HOSTED_PAGES_PER_RUN = 5;
+
+/**
+ * Remove every file that the account deployed as a hosted app. Nothing but the
+ * subject in the live actor row leads to these files, and the tombstone no
+ * longer has it, so the account stays reserved until none is left.
+ *
+ * Every page lists what is left from the beginning. An interrupted run needs no
+ * record of how far it came, and a repeated one finds nothing to do. The caller
+ * must first settle the account's unfinished writes.
+ */
+export async function purgeActorHostedFiles(
+  db: Database,
+  media: ObjectStore | undefined,
+  apId: string,
+  beforeExternalWait?: () => Promise<void>,
+): Promise<void> {
+  const actor = await db
+    .select({ takosUserId: actors.takosUserId })
+    .from(actors)
+    .where(eq(actors.apId, apId))
+    .get();
+  const prefix = hostedAccountPrefix(actor?.takosUserId ?? null);
+  if (!prefix) return;
+  if (!media?.list) {
+    // No app can be deployed to such a store. One that an older version
+    // accepted cannot be found here, and cannot be told from none.
+    log.warn("Object storage cannot list hosted files of a deleted account", {
+      event: "actors.account.hosted_files_unlisted",
+      actor: apId,
+    });
+    return;
+  }
+  for (let page = 0; page < HOSTED_PAGES_PER_RUN; page += 1) {
+    await beforeExternalWait?.();
+    const { keys, complete } = await media.list(prefix, HOSTED_FILES_PER_PAGE);
+    if (!keys.every((key) => key.startsWith(prefix)))
+      throw new Error("object storage listed a key outside the prefix");
+    if (keys.length > 0) {
+      // The person may sign in again after the deletion and deploy to the same
+      // keys, so a worker that lost its lease must not delete them.
+      await beforeExternalWait?.();
+      await media.delete(keys);
+    }
+    if (complete) return;
+  }
+  throw new AccountDeletionConflictError();
 }
 
 /**
@@ -796,6 +850,7 @@ export async function teardownActor(
     .update(actors)
     .set({ iconUrl: null, headerUrl: null })
     .where(eq(actors.apId, apId));
+  await purgeActorHostedFiles(db, env.MEDIA, apId, options.beforeExternalWait);
   await purgeActorMediaUploads(db, env.MEDIA, apId, options.beforeExternalWait);
 
   // Tombstone + scrub the actor row only when the caller asks for immediate

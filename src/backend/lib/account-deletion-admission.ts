@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import {
   actors,
   actorWriteAssertions,
+  mediaUploadAttempts,
   notDeleted,
   type Database,
   type D1Statement,
@@ -38,6 +39,38 @@ export async function cleanupFailedMediaUpload(
   const db = requestDatabases.get(c) ?? c.get("db");
   await settleMediaUploadAttempt(db, attempt);
   await cleanupMediaUploadAttempt(db, c.env, attempt);
+}
+
+/**
+ * Run `write`, which puts objects for `owner`, while the deletion of that
+ * account waits for it. Inserting the attempt is the admission check: it fails
+ * once the account is reserved or gone, and after it no deletion can finish
+ * before every put has settled. `write` must therefore not leave a put running.
+ *
+ * `attemptKey` names the attempt. It must be unique, and no object may have it.
+ */
+export async function holdDeletionWhileWriting<T>(
+  c: Context<{ Bindings: Env; Variables: Variables }>,
+  owner: Pick<Actor, "ap_id" | "public_key_pem">,
+  attemptKey: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  const db = requestDatabases.get(c) ?? c.get("db");
+  const attempt: MediaUploadAttempt = {
+    id: crypto.randomUUID(),
+    r2Key: attemptKey,
+    uploaderApId: owner.ap_id,
+    publicKeyPem: owner.public_key_pem,
+    phase: "putting",
+    createdAt: new Date().toISOString(),
+  };
+  await db.insert(mediaUploadAttempts).values(attempt);
+  try {
+    return await write();
+  } finally {
+    await settleMediaUploadAttempt(db, attempt);
+    await cleanupMediaUploadAttempt(db, c.env, attempt);
+  }
 }
 
 /** A deleting parent remains reserved even when a legacy child was not live. */

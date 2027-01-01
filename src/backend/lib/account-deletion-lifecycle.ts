@@ -18,7 +18,11 @@ import {
   isAccountDeletionWriteConflict,
 } from "./errors.ts";
 import { reconcileActorUploadAttempts } from "./media-upload-lifecycle.ts";
-import { purgeActorMediaUploads, teardownActor } from "./account-teardown.ts";
+import {
+  purgeActorHostedFiles,
+  purgeActorMediaUploads,
+  teardownActor,
+} from "./account-teardown.ts";
 import {
   configuredAppUrl,
   withRequiredBackgroundPublicOrigin,
@@ -346,15 +350,26 @@ async function runOperation(
 
   // A PUT started before reservation may outlive an earlier teardown attempt.
   // Pre-0035 completed targets can also retain failed physical deletion jobs
-  // whose metadata was already removed. Reconcile both under their operation
-  // guard rather than stranding them behind cascadeComplete forever.
+  // whose metadata was already removed, and a target that an older version
+  // completed can retain hosted files. Reconcile all of them under their
+  // operation guard rather than stranding them behind cascadeComplete forever.
   // The final SQL assertion repeats the absence proof at commit time.
   for (const target of targets) {
     await renewLease(db, operation);
     const guardedDb = guardedOperationDb(db, operation, target);
     await reconcileActorUploadAttempts(guardedDb, env, target.actorApId);
-    await purgeActorMediaUploads(guardedDb, env.MEDIA, target.actorApId, () =>
-      renewLease(db, operation),
+    const beforeExternalWait = () => renewLease(db, operation);
+    await purgeActorHostedFiles(
+      guardedDb,
+      env.MEDIA,
+      target.actorApId,
+      beforeExternalWait,
+    );
+    await purgeActorMediaUploads(
+      guardedDb,
+      env.MEDIA,
+      target.actorApId,
+      beforeExternalWait,
     );
   }
   await renewLease(db, operation);

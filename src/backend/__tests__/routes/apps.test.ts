@@ -88,6 +88,16 @@ class MemoryR2Bucket {
     return new MemoryR2ObjectBody(object.bytes, object.contentType);
   }
 
+  async delete(key: string | readonly string[]): Promise<void> {
+    for (const one of typeof key === "string" ? [key] : key)
+      this.objects.delete(one);
+  }
+
+  async list(prefix: string, limit: number) {
+    const keys = this.keys().filter((key) => key.startsWith(prefix));
+    return { keys: keys.slice(0, limit), complete: keys.length <= limit };
+  }
+
   keys(): string[] {
     return [...this.objects.keys()];
   }

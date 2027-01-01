@@ -190,6 +190,8 @@ export type Variables = {
   /** Internal app-instance identity used to isolate in-memory cache fallback. */
   cacheNamespace?: object;
   oauthToken?: { sub: string; scope: string; client_id: string };
+  /** The account on this instance that `oauthToken` was issued for. */
+  oauthPerson?: Pick<Actor, "ap_id" | "public_key_pem">;
 };
 
 // Local actor (Person)

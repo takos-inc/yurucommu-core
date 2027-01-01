@@ -8,21 +8,11 @@ import {
 import { isOidcAudience, isSameOidcIssuer } from "../lib/oidc-id-token.ts";
 import { isBoundTakosumiIssuer } from "../lib/takosumi-oidc-issuer.ts";
 import { findOAuthActor } from "../lib/oauth-actor.ts";
+import { isSafeSubject } from "../lib/hosted-apps.ts";
 import { assertActorNotReserved } from "../lib/account-deletion-admission.ts";
 import { isRecord } from "../lib/parse-helpers.ts";
 
 const INTROSPECTION_TIMEOUT_MS = 5_000;
-
-/**
- * A subject becomes part of storage keys and URLs, so it must be one path
- * segment that needs no encoding. Takosumi Accounts issues `tsub_<base64url>`.
- */
-export function isSafeSubject(subject: unknown): subject is string {
-  return (
-    typeof subject === "string" &&
-    /^[A-Za-z0-9_-][A-Za-z0-9._~-]{0,254}$/.test(subject)
-  );
-}
 
 /**
  * Whether the configured issuer describes an access token that it issued to
@@ -136,6 +126,10 @@ export function requireBearerAuth(
     await assertActorNotReserved(db, person.apId);
 
     c.set("oauthToken", { sub: info.sub, scope, client_id: clientId });
+    c.set("oauthPerson", {
+      ap_id: person.apId,
+      public_key_pem: person.publicKeyPem,
+    });
     await next();
   };
 }

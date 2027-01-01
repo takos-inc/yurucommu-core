@@ -78,6 +78,41 @@ This source change provides no public mutation endpoint or automatic override
 for that operation. Operator authorization, backup/restore evidence, and proof
 of write quiescence remain separate requirements.
 
+## Hosted apps
+
+A person can deploy apps with an access token (`POST /api/apps/:name/deploy`).
+The files are stored and served below `hosted/<subject>/`, where the subject is
+the one in the person's `takos:<subject>` id. No table records them.
+`src/backend/lib/hosted-apps.ts` is the only code that builds this prefix, and
+it refuses a subject that is not one plain path segment.
+
+Each target's cascade removes its hosted files before its media, and every run
+looks for them again before the final batch. The prefix comes from the live
+actor row, because the tombstone no longer has the subject. Each page lists what
+is left from the beginning, so an interrupted run leaves no position to record
+and a repeat is harmless. One run removes at most 5 pages of 100 files for each
+target; an account with more keeps its reservation and the next run continues.
+The worker renews its lease before each listing and each deletion, because the
+same person may sign in again afterwards and deploy to the same keys.
+
+A deploy records one attempt in `media_upload_attempts` before its first put and
+removes it after its last one. The same trigger therefore refuses a deploy to a
+reserved or deleted account, and a deletion cannot finish while a deploy writes.
+The recovery limit above applies to this attempt too. Its key names no object.
+
+`ObjectStore.list` is optional. R2, `edge.objects`, the managed object bucket
+and the Bun file store implement it; the S3 fetch adapter does not, because its
+host supplies requests for single objects only. A store without it accepts no
+deploy. A deletion on such a store continues and logs
+`actors.account.hosted_files_unlisted`, because files that an older version
+stored there cannot be told from none.
+
+Accounts deleted before this rule kept their hosted files, and nothing in the
+database leads to them. An operator can compare the subjects below `hosted/`
+with the `takos:` ids of actors that are not deleted. Do this only while the
+instance accepts no sign-in and no deploy: the comparison does not stop a person
+from returning with the same subject.
+
 ## What the retained row is not
 
 After the final batch the `actors` row, its AP id and its signing key remain

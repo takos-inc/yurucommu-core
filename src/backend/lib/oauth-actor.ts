@@ -16,6 +16,15 @@ export function oauthUserId(providerId: string, subject: string): string {
   return `${providerId}:${subject}`;
 }
 
+/** The provider's subject in a stored id, or null if it is not that provider's. */
+export function oauthSubject(
+  providerId: string,
+  userId: string | null,
+): string | null {
+  const namespace = oauthUserId(providerId, "");
+  return userId?.startsWith(namespace) ? userId.slice(namespace.length) : null;
+}
+
 /** The account that signs in to this instance as a provider's subject. */
 export function findOAuthActor(
   db: Database,

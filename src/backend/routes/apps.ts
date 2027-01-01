@@ -1,8 +1,12 @@
 import { Hono } from "hono";
 import { ASSET_RESPONSE_MIME_TYPES } from "../lib/asset-response-mime.ts";
 import type { Env, Variables } from "../types.ts";
-import { isSafeSubject, requireBearerAuth } from "../middleware/bearer-auth.ts";
+import { generateId } from "../lib/ap-ids.ts";
+import { holdDeletionWhileWriting } from "../lib/account-deletion-admission.ts";
+import { hostedAppPrefix } from "../lib/hosted-apps.ts";
+import { requireBearerAuth } from "../middleware/bearer-auth.ts";
 import { rateLimit, RateLimitConfigs } from "../middleware/rate-limit.ts";
+import { tryRegisterWaitUntil } from "../runtime/wait-until.ts";
 
 type AppEnv = { Bindings: Env; Variables: Variables };
 
@@ -110,16 +114,6 @@ function createHostedHeaders(
   return headers;
 }
 
-/**
- * The one place that turns a subject and an app name into a storage prefix.
- * The same string, below the origin, is the app's public path.
- */
-function hostedAppPrefix(subject: string, appName: string): string | null {
-  return isSafeSubject(subject) && /^[a-zA-Z0-9_-]{1,64}$/.test(appName)
-    ? `hosted/${subject}/${appName}/`
-    : null;
-}
-
 // Deploy API (mounted at /api/apps)
 
 export const appsApiRoutes = new Hono<AppEnv>();
@@ -132,6 +126,7 @@ appsApiRoutes.post(
   async (c) => {
     const appName = c.req.param("name");
     const token = c.get("oauthToken")!;
+    const person = c.get("oauthPerson")!;
 
     // The token's subject is already safe, so only the app name can be refused:
     // alphanumeric, hyphens, underscores only
@@ -185,7 +180,11 @@ appsApiRoutes.post(
       contentType?: unknown;
     }>;
 
-    const results: Array<{ path: string; status: string }> = [];
+    const uploads: Array<{
+      key: string;
+      content: ArrayBuffer;
+      contentType: string;
+    }> = [];
 
     for (const file of files) {
       if (typeof file.path !== "string" || typeof file.content !== "string") {
@@ -252,22 +251,46 @@ appsApiRoutes.post(
         contentType = inferContentType(normalizedPath);
       }
 
-      const media = c.env.MEDIA;
-      if (!media) {
-        return c.json({ error: "object_storage_unavailable" }, 503);
-      }
-      const r2Key = `${appPrefix}${normalizedPath}`;
-      await media.put(r2Key, contentBytes, {
+      uploads.push({
+        key: `${appPrefix}${normalizedPath}`,
+        content: contentBytes,
         contentType,
       });
-
-      results.push({ path: normalizedPath, status: "uploaded" });
     }
+
+    const media = c.env.MEDIA;
+    if (!media) {
+      return c.json({ error: "object_storage_unavailable" }, 503);
+    }
+    if (!media.list) {
+      return c.json(
+        {
+          error: "object_storage_unavailable",
+          error_description:
+            "The object storage of this instance cannot list files, so an app could not be removed with its account",
+        },
+        503,
+      );
+    }
+
+    const writing = holdDeletionWhileWriting(
+      c,
+      person,
+      `${appPrefix}${generateId()}`,
+      async () => {
+        for (const { key, content, contentType } of uploads)
+          await media.put(key, content, { contentType });
+      },
+    );
+    // An interrupted deploy would hold the account's deletion back, so finish
+    // it even if the client goes away. The error belongs to this request.
+    tryRegisterWaitUntil(c, Promise.allSettled([writing]));
+    await writing;
 
     const appUrl = c.env.APP_URL ?? `https://${new URL(c.req.url).host}`;
     const deployedUrl = `${appUrl}/${appPrefix}`;
 
-    return c.json({ url: deployedUrl, files: results.length });
+    return c.json({ url: deployedUrl, files: uploads.length });
   },
 );
 
