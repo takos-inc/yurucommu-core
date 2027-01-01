@@ -288,6 +288,19 @@ describe("edge.objects storage adapter", () => {
     expect(facade.deletes).toEqual(["a", "c"]);
     expect([...facade.store.keys()]).toEqual(["b"]);
   });
+
+  test("lists a limited page of keys under a prefix", async () => {
+    const media = wrapEdgeObjects(createFakeEdgeObjects());
+    for (const key of ["a/1", "a/2", "ab/1"]) await media.put(key, key);
+    expect(await media.list!("a/", 1)).toEqual({
+      keys: ["a/1"],
+      complete: false,
+    });
+    expect(await media.list!("a/", 2)).toEqual({
+      keys: ["a/1", "a/2"],
+      complete: true,
+    });
+  });
 });
 
 // --- R2 parity -------------------------------------------------------------

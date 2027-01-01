@@ -11,7 +11,8 @@ import {
 
 export { keyHash };
 
-const { mkdir, unlink, lstat, realpath, open } = await import("fs/promises");
+const { mkdir, unlink, lstat, realpath, open, readdir } =
+  await import("fs/promises");
 
 // Generation state is deliberately kept outside the public object namespace.
 // The sibling directory name is derived from the storage directory, so a
@@ -121,6 +122,26 @@ export class BunStorageFiles {
       this.getResolvedBasePath(),
       `${key}.meta.json`,
     );
+  }
+
+  /** Keys of the body and sidecar files that older versions wrote by name. */
+  async legacyKeys(prefix: string): Promise<string[]> {
+    const directory = prefix.slice(0, prefix.lastIndexOf("/") + 1);
+    const resolved = await this.resolveExistingLegacyPath(
+      this.legacyBodyPath(directory),
+    );
+    if (!resolved) return [];
+    const entries = await readdir(resolved, {
+      recursive: true,
+      withFileTypes: true,
+    });
+    return entries
+      .filter((entry) => entry.isFile())
+      .map((entry) =>
+        path.relative(resolved, path.join(entry.parentPath, entry.name)),
+      )
+      .map((name) => `${directory}${name.split(path.sep).join("/")}`)
+      .filter((key) => key.startsWith(prefix));
   }
 
   private getInternalStorePath(): string {

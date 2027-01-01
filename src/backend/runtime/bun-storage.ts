@@ -1286,4 +1286,55 @@ export class BunStorage implements ObjectStore {
       await this.removeGenerationIfUnreferenced(k, previousGeneration);
     }
   }
+
+  /**
+   * The store is keyed by digest, so this reads every commit marker, as startup
+   * recovery does. It serves a rare operation, not a request path.
+   */
+  async list(prefix: string, limit: number) {
+    // Like `get`, trust a marker over a file from an older version of this
+    // store: a deleted marker hides such a file.
+    const marked = new Map<string, boolean>();
+    const root = await this.files.getRealInternalStorePath();
+    for (const entry of await readdir(root, { withFileTypes: true })) {
+      if (!DIGEST_PATTERN.test(entry.name)) continue;
+      const record = await this.readListedCommitRecord(
+        path.join(root, entry.name, COMMIT_FILE),
+      );
+      if (!record) continue;
+      const key = recoveryCommitRecordKey(record, entry);
+      if (key?.startsWith(prefix)) marked.set(key, isCommittedRecord(record));
+    }
+    for (const key of await this.files.legacyKeys(prefix)) {
+      if (!marked.has(key)) marked.set(key, true);
+    }
+    const keys = [...marked]
+      .filter(([, stored]) => stored)
+      .map(([key]) => key)
+      .sort();
+    return { keys: keys.slice(0, limit), complete: keys.length <= limit };
+  }
+
+  /** An absent or unparsable marker names no object; `get` finds none either. */
+  private async readListedCommitRecord(
+    markerPath: string,
+  ): Promise<Partial<CommitRecord> | undefined> {
+    for (let attempt = 1; ; attempt += 1) {
+      let text: string;
+      try {
+        text = await this.files.readOwnedInternalFileText(markerPath);
+      } catch (error) {
+        if (isNotFoundError(error)) return undefined;
+        if (!isFileIdentityRace(error) || attempt === MARKER_READ_ATTEMPTS)
+          throw error;
+        await yieldForFilesystem();
+        continue;
+      }
+      try {
+        return (JSON.parse(text) ?? undefined) as Partial<CommitRecord>;
+      } catch {
+        return undefined;
+      }
+    }
+  }
 }

@@ -250,10 +250,10 @@ export class EdgeObjectsBucket {
  * The provider-neutral {@link ObjectStore} over the same bucket.
  *
  * This is the port the core's own routes speak, and it stays deliberately
- * narrower than R2 — flat metadata, no enumeration, no separate head — so app
- * code does not grow a dependency on a vendor object shape. Code that WANTS R2
- * takes {@link EdgeObjectsBucket} instead; both run the same adapter, so the
- * media path proves it.
+ * narrower than R2 — flat metadata, a listing of keys alone, no separate head —
+ * so app code does not grow a dependency on a vendor object shape. Code that
+ * WANTS R2 takes {@link EdgeObjectsBucket} instead; both run the same adapter,
+ * so the media path proves it.
  */
 export class EdgeObjectStorage implements ObjectStore {
   readonly #bucket: EdgeObjectsBucket;
@@ -287,6 +287,14 @@ export class EdgeObjectStorage implements ObjectStore {
 
   async delete(key: string | readonly string[]): Promise<void> {
     await this.#bucket.delete(key);
+  }
+
+  async list(prefix: string, limit: number) {
+    const page = await this.#bucket.list({ prefix, limit });
+    return {
+      keys: page.objects.map((object) => object.key),
+      complete: !page.truncated,
+    };
   }
 }
 

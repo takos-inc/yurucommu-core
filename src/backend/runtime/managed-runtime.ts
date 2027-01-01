@@ -4,9 +4,11 @@ import {
   managedRuntimeGatewayFailure,
   managedRuntimeKeyValueListRequest,
   managedRuntimeKeyValueRequest,
+  managedRuntimeObjectListRequest,
   managedRuntimeObjectRequest,
   parseManagedRuntimeKeyValueListResponse,
   parseManagedRuntimeConnectionMaterialization,
+  parseManagedRuntimeObjectListResponse,
   type ManagedRuntimeConnectionMaterialization,
 } from "@takosjp/takosumi-contract/managed-runtime-connections";
 
@@ -300,6 +302,24 @@ class ManagedRuntimeObjectStorage implements ObjectStore {
         this.options.maxMetadataResponseBytes,
       );
     }
+  }
+
+  async list(prefix: string, limit: number) {
+    const request = managedRuntimeObjectListRequest(this.options.authority, {
+      idempotencyKey: this.options.idempotencyKey(),
+      prefix,
+      limit,
+    });
+    // A page of keys outgrows the limit for one acknowledgment.
+    const response = await checkedResponse(
+      await this.options.gateway.fetch(request),
+      this.options.maxValueResponseBytes,
+    );
+    const page = parseManagedRuntimeObjectListResponse(await response.json());
+    return {
+      keys: page.objects.map((object) => object.key),
+      complete: !page.truncated,
+    };
   }
 }
 

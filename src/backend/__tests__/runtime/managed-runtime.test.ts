@@ -318,6 +318,49 @@ describe("managed runtime data adapters", () => {
     expect(requests.at(-1)!.method).toBe("DELETE");
   });
 
+  test("ObjectBucket lists a limited page of keys under a prefix", async () => {
+    const requests: Request[] = [];
+    let truncated = true;
+    // A full page is longer than the limit for one acknowledgment.
+    const keys = Array.from(
+      { length: 100 },
+      (_, index) => `apps/${"x".repeat(300)}/${index}`,
+    );
+    const storage = createManagedRuntimeObjectStorage({
+      materialization: materialization(),
+      gateway: {
+        async fetch(request) {
+          requests.push(request);
+          return Response.json({
+            objects: keys.map((key) => ({
+              key,
+              size: 1,
+              uploaded: "2027-01-01T00:00:00.000Z",
+            })),
+            truncated,
+            ...(truncated ? { cursor: "next" } : {}),
+          });
+        },
+      },
+      alias: "media",
+      idempotencyKey: () => "yurucommu.object:list",
+    });
+
+    expect(await storage.list!("apps/", 100)).toEqual({
+      keys,
+      complete: false,
+    });
+    const url = new URL(requests[0]!.url);
+    expect(requests[0]!.method).toBe("GET");
+    expect(url.pathname.endsWith("/objects")).toBe(true);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      prefix: "apps/",
+      limit: "100",
+    });
+    truncated = false;
+    expect((await storage.list!("apps/", 100)).complete).toBe(true);
+  });
+
   test("ObjectBucket forwards Blob bytes and metadata without length mismatches", async () => {
     let captured: Request | undefined;
     const bytes = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]);

@@ -1399,6 +1399,57 @@ test("BunStorage upgrades legacy .yurucommu-objects keys without reserving them"
   }
 });
 
+test("BunStorage lists exactly the keys that it would read", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "yurucommu-storage-list-"));
+  const storagePath = path.join(root, "storage");
+  const listed = async (storage: BunStorage, prefix: string) => {
+    const page = await storage.list(prefix, 100);
+    expect(page.complete).toBe(true);
+    for (const key of page.keys)
+      expect(await objectText(await storage.get(key))).not.toBe("");
+    return page.keys;
+  };
+
+  try {
+    // Files that an older version wrote by name, one of them since replaced
+    // and one deleted while its file could not be removed.
+    await mkdir(path.join(storagePath, "a", "old"), { recursive: true });
+    for (const name of ["old/1", "old/1.meta.json", "2"])
+      await writeFile(path.join(storagePath, "a", name), "{}");
+    const storage = await BunStorage.create(storagePath);
+    expect(await listed(storage, "a/")).toEqual([
+      "a/2",
+      "a/old/1",
+      "a/old/1.meta.json",
+    ]);
+    for (const key of ["a/2", "a/3", "ab/1", "a"]) await storage.put(key, key);
+    await storage.put("a/4", "deleted");
+    await storage.delete("a/4");
+    await writeFile(path.join(storagePath, "a", "4"), "left behind");
+
+    expect(await listed(storage, "a/")).toEqual([
+      "a/2",
+      "a/3",
+      "a/old/1",
+      "a/old/1.meta.json",
+    ]);
+    expect(await listed(storage, "a/o")).toEqual([
+      "a/old/1",
+      "a/old/1.meta.json",
+    ]);
+    expect(await storage.list("a/", 2)).toEqual({
+      keys: ["a/2", "a/3"],
+      complete: false,
+    });
+
+    await storage.delete(await listed(storage, "a/"));
+    expect(await listed(storage, "a/")).toEqual([]);
+    expect(await listed(storage, "")).toEqual(["a", "ab/1"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("BunStorage physically reclaims prior generations after overwrite and delete", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "yurucommu-storage-gc-"));
   const storagePath = path.join(root, "storage");

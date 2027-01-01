@@ -73,6 +73,14 @@ class CloudflareStorage implements ObjectStore {
       typeof key === "string" ? key : ([...key] as string[]),
     );
   }
+
+  async list(prefix: string, limit: number) {
+    const page = await this.bucket.list({ prefix, limit });
+    return {
+      keys: page.objects.map((object) => object.key),
+      complete: !page.truncated,
+    };
+  }
 }
 
 /**

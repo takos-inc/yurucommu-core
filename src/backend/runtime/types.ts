@@ -100,9 +100,9 @@ export interface ObjectStoreObject {
 /**
  * Provider-neutral object storage seam.
  *
- * Implementations expose only the operations used by production code. Object
- * enumeration and separate metadata probes are intentionally not part of the
- * contract; batch deletion is represented by passing an array of keys.
+ * Implementations expose only the operations used by production code. Separate
+ * metadata probes are intentionally not part of the contract; batch deletion is
+ * represented by passing an array of keys.
  */
 export interface ObjectStore {
   put(
@@ -114,6 +114,20 @@ export interface ObjectStore {
   get(key: string): Promise<ObjectStoreObject | null>;
 
   delete(key: string | readonly string[]): Promise<void>;
+
+  /**
+   * Up to `limit` (at most 1000) stored keys that start with `prefix`.
+   * `complete` says that no other key does. There is no cursor: the caller
+   * deletes what it was given and asks again.
+   *
+   * Optional, because a host may supply a store that cannot enumerate. Such a
+   * store holds no hosted apps: their keys are recorded nowhere else, so they
+   * could not be removed together with the account that deployed them.
+   */
+  list?(
+    prefix: string,
+    limit: number,
+  ): Promise<{ keys: readonly string[]; complete: boolean }>;
 }
 
 /**
