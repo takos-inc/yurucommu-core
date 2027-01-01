@@ -52,6 +52,7 @@ import {
   type VerifiedTakosumiAppGrant,
 } from "../lib/oidc-id-token.ts";
 import { hasForeignMediaReference } from "../lib/media-ownership.ts";
+import { findOAuthActor, oauthUserId } from "../lib/oauth-actor.ts";
 
 export type { VerifiedTakosumiAppGrant } from "../lib/oidc-id-token.ts";
 
@@ -722,22 +723,9 @@ export async function findOrCreateOAuthActor(
   },
   verifiedTakosumiGrant?: VerifiedTakosumiAppGrant,
 ) {
-  // Namespace EVERY provider's subject by its provider id (`takos:<sub>`,
-  // `google:<id>`, `x:<id>`). Previously the `takos` subject was stored verbatim
-  // — the only un-namespaced source — so a trusted-but-misconfigured/compromised
-  // issuer that emitted sub="password:owner" or "local:tako" would resolve the
-  // get-or-create (keyed solely on takosUserId) to the reserved, higher-privileged
-  // password-owner / local sub-account row instead of provisioning a fresh actor,
-  // bypassing the owner-pin guard (which only runs on the CREATE path). Prefixing
-  // it confines the takos subject space so it can never overlap the reserved
-  // password:/local:/google:/x: keys. (Migration 0016 prefixes existing rows.)
-  const providerUserId = `${providerId}:${userInfo.id}`;
+  const providerUserId = oauthUserId(providerId, userInfo.id);
 
-  let actorData = await db
-    .select()
-    .from(actors)
-    .where(eq(actors.takosUserId, providerUserId))
-    .get();
+  let actorData = await findOAuthActor(db, providerId, userInfo.id);
 
   if (!actorData) {
     // createActorFromOAuth returns null when the owner-slot pin refuses this

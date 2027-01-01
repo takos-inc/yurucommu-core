@@ -223,6 +223,22 @@ function selectEcKey(keys: Jwk[], kid: string | undefined): Jwk | undefined {
   return ecKeys.length === 1 ? ecKeys[0] : undefined;
 }
 
+/** An issuer names one origin with or without trailing slashes. */
+export function isSameOidcIssuer(claimed: unknown, issuer: string): boolean {
+  const norm = (s: string) => s.replace(/\/+$/, "");
+  return (
+    typeof claimed === "string" &&
+    claimed !== "" &&
+    norm(claimed) === norm(issuer)
+  );
+}
+
+/** A token is for this app only when its `aud` names the app's client id. */
+export function isOidcAudience(aud: unknown, clientId: string): boolean {
+  if (!clientId) return false;
+  return Array.isArray(aud) ? aud.includes(clientId) : aud === clientId;
+}
+
 /**
  * Verify an OIDC ID Token (ES256) against the issuer's JWKS and validate its
  * core claims. Returns the decoded claims on success; throws on any failure.
@@ -270,16 +286,10 @@ export async function verifyOidcIdToken(
   if (!ok) throw new Error("id_token signature invalid");
 
   // Standard claim validation (fail closed).
-  const norm = (s: string) => s.replace(/\/+$/, "");
-  if (!claims.iss || norm(claims.iss) !== norm(opts.issuer)) {
+  if (!isSameOidcIssuer(claims.iss, opts.issuer)) {
     throw new Error("id_token iss mismatch");
   }
-  const auds = Array.isArray(claims.aud)
-    ? claims.aud
-    : claims.aud
-      ? [claims.aud]
-      : [];
-  if (!auds.includes(opts.clientId)) {
+  if (!isOidcAudience(claims.aud, opts.clientId)) {
     throw new Error("id_token aud mismatch");
   }
   const nowSec = Math.floor(Date.now() / 1000);
