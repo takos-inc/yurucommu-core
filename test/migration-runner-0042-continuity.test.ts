@@ -9,6 +9,7 @@ import { openBunMigrationDatabase } from "../src/backend/runtime/bun-migrations.
 const MIGRATIONS_DIR = join(import.meta.dir, "../migrations");
 const SCOPED_MEDIA_MIGRATION = "0042_scoped_media_staged_references.sql";
 const ISSUER_MIGRATION = "0043_takosumi_oidc_issuer.sql";
+const FORMER_RECIPIENT_MIGRATION = "0044_former_recipient_names.sql";
 
 function sqliteExecutor(
   db: ReturnType<typeof openBunMigrationDatabase>,
@@ -191,8 +192,11 @@ test("production migration activation preserves scoped media through 0042 and re
       ...prior.applied,
       SCOPED_MEDIA_MIGRATION,
     ]);
-    expect(resumed.applied).toEqual([ISSUER_MIGRATION]);
-    expect(appliedNames(db).at(-1)).toBe(ISSUER_MIGRATION);
+    expect(resumed.applied).toEqual([
+      ISSUER_MIGRATION,
+      FORMER_RECIPIENT_MIGRATION,
+    ]);
+    expect(appliedNames(db).at(-1)).toBe(FORMER_RECIPIENT_MIGRATION);
     expect(
       db
         .query<{ sql: string }, []>(
@@ -262,7 +266,7 @@ test("production migration activation installs the complete clean ledger", async
       .filter((name) => /^\d{4}_.+\.sql$/u.test(name))
       .sort();
     expect(result.applied).toEqual(files);
-    expect(result.applied).toHaveLength(42);
+    expect(result.applied).toHaveLength(43);
     expect(appliedNames(db)).toEqual(files);
     expect(
       db

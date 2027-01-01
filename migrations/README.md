@@ -23,6 +23,39 @@ objects cannot pin local R2 blobs or block local media/account deletion. Apply
 before serving the corresponding engine with old writers closed; preserve state
 and repair forward rather than downgrading triggers.
 
+### Migration 0044 and reused names
+
+Registration keeps what was addressed to a deleted account separate from a new
+account under the same handle. Migration 0044 does this once for names reused
+before the upgrade, and only on positive evidence. In direct and
+followers-only objects it changes only `to_json` / `cc_json`, from the account
+id to `<id>#former`, when this server stored the object before the current
+account row was created: `published` for a local object, the stored `Create`
+activity for a remote one-to-one message. It deletes nothing. The author sees
+the old conversation as a separate thread. An installation where no name was
+reused is unchanged.
+
+It leaves an object alone when the current account has a recipient row for it,
+and leaves every object alone for an account that still has an inbox row,
+recipient row, post or follow older than its own row. Account deletion removes
+all of those, so they mean that the row was rebuilt, for example by a restore
+or a repeated owner bootstrap. If an operator rebuilt an account row by hand
+and none of those rows survived, set its `created_at` back to the original time
+before applying this file.
+
+A missing recipient row alone is not evidence, because older releases could
+deliver a message without one. These therefore stay readable by the current
+account at their URL: anything addressed to an account that was registered
+again before its old row was removed (that kept the first creation time); a
+remote one-to-one message without its stored `Create` activity; a remote
+mention outside a one-to-one conversation; and anything stored less than a
+minute before the account was created.
+
+The file reads every direct and followers-only object. Apply it with the other
+numbered migrations; the engine also runs against a database without it. An
+older engine reads the renamed ids as unknown accounts, so a rollback does not
+reopen anything.
+
 ### Migration 0043 and Takosumi sign-in
 
 The earlier, unpublished candidate named `0042_takosumi_oidc_issuer.sql`

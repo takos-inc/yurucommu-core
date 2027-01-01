@@ -98,8 +98,18 @@ An AP id is derived from the handle, so registering a freed handle reuses the
 id, whether the old row is still retained or already reaped. The batch that
 claims the id therefore removes follows in both directions (with counterparty
 counts), inbox and recipient rows, community invitations and join requests, and
-activities still keyed by it. Other accounts' blocks and mutes of the id stay.
-Text of old messages that names the id in `to`/`cc` is not rewritten.
+activities still keyed by it, and community memberships with their count. Other
+accounts' blocks and mutes of the id stay.
+
+Objects by other authors that name the id in `to`/`cc` are retained, and the
+read gate honours those names. The same batch renames the id there to
+`<id>#former-<random>`, which no account can hold. Posts, messages, replies,
+interactions and attachments addressed to the previous account therefore stay
+closed to the new one, and the author keeps them as a separate thread. Content
+and mention links are not changed. If one of these objects is reserved by a
+deletion in progress, the registration fails and can be retried afterwards.
+Migration 0044 covers names reused before this; see
+[migrations](../../migrations/README.md#migration-0044-and-reused-names).
 
 ## Evidence boundary
 
