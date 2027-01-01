@@ -4,11 +4,12 @@
 -- A local actor id is derived from its handle, and the read gate honours the
 -- ids in to_json / cc_json. Registration now renames a previous holder's id in
 -- those lists. This file does the same once for names reused before that, and
--- only where the stored data shows that the current account was not the
--- addressee:
---   * a conversation message without the recipient row that every delivery to a
---     local account commits with the message (registration removed that row);
---   * a local private object published before the current account was created.
+-- only on positive evidence: this server stored the object before the current
+-- account row was created, so the id it names belonged to an earlier row.
+--
+-- A missing object_recipients row is NOT such evidence. Releases up to v1.2.6
+-- wrote it separately from the message and could deliver without it, and an
+-- interrupted deletion can remove it from an account that still exists.
 --
 -- No row is deleted and no content changes. The author keeps the conversation
 -- as a separate thread. Re-running after an interruption is safe: a renamed id
@@ -19,6 +20,9 @@ CREATE TABLE IF NOT EXISTS former_recipient_names (
   PRIMARY KEY (object_ap_id, recipient_ap_id)
 );
 
+-- Local objects: `published` is this server's clock and no edit changes it or
+-- the addressees. julianday() because the two columns use different text
+-- formats; the minute allows for two writers whose clocks disagree slightly.
 INSERT OR IGNORE INTO former_recipient_names (object_ap_id, recipient_ap_id)
 SELECT o.ap_id, a.ap_id
 FROM objects AS o
@@ -27,17 +31,8 @@ JOIN actors AS a ON a.ap_id = named.value AND a.deleted_at IS NULL
 WHERE o.visibility IN ('direct', 'followers')
   AND named.type = 'text'
   AND a.ap_id <> o.attributed_to
-  AND (
-    (o.is_local = 1 AND o.published < a.created_at)
-    OR (
-      o.visibility = 'direct' AND o.type = 'Note'
-      AND o.conversation IS NOT NULL AND o.community_ap_id IS NULL
-      AND NOT EXISTS (
-        SELECT 1 FROM object_recipients AS r
-        WHERE r.object_ap_id = o.ap_id AND r.recipient_ap_id = a.ap_id AND r.type = 'to'
-      )
-    )
-  );
+  AND o.is_local = 1
+  AND julianday(o.published) < julianday(a.created_at, '-1 minutes');
 
 INSERT OR IGNORE INTO former_recipient_names (object_ap_id, recipient_ap_id)
 SELECT o.ap_id, a.ap_id
@@ -47,17 +42,68 @@ JOIN actors AS a ON a.ap_id = named.value AND a.deleted_at IS NULL
 WHERE o.visibility IN ('direct', 'followers')
   AND named.type = 'text'
   AND a.ap_id <> o.attributed_to
-  AND (
-    (o.is_local = 1 AND o.published < a.created_at)
-    OR (
-      o.visibility = 'direct' AND o.type = 'Note'
-      AND o.conversation IS NOT NULL AND o.community_ap_id IS NULL
-      AND NOT EXISTS (
-        SELECT 1 FROM object_recipients AS r
-        WHERE r.object_ap_id = o.ap_id AND r.recipient_ap_id = a.ap_id AND r.type = 'to'
+  AND o.is_local = 1
+  AND julianday(o.published) < julianday(a.created_at, '-1 minutes');
+
+-- Remote one-to-one messages: a peer chooses `published`, so use the time this
+-- server stored the Create activity. An Update can address an old message to
+-- the current account, and always writes that account's recipient row.
+INSERT OR IGNORE INTO former_recipient_names (object_ap_id, recipient_ap_id)
+SELECT o.ap_id, a.ap_id
+FROM objects AS o
+JOIN json_each(CASE WHEN json_valid(o.to_json) THEN o.to_json ELSE '[]' END) AS named
+JOIN actors AS a ON a.ap_id = named.value AND a.deleted_at IS NULL
+WHERE o.visibility = 'direct'
+  AND o.type = 'Note'
+  AND o.conversation IS NOT NULL
+  AND o.community_ap_id IS NULL
+  AND named.type = 'text'
+  AND a.ap_id <> o.attributed_to
+  AND o.is_local = 0
+  AND EXISTS (
+    SELECT 1 FROM activities AS received
+    WHERE received.object_ap_id = o.ap_id
+      AND received.type = 'Create'
+      AND julianday(received.created_at) < julianday(a.created_at, '-1 minutes')
+  );
+
+-- The current account was recorded as a recipient of this very object.
+DELETE FROM former_recipient_names
+WHERE EXISTS (
+  SELECT 1 FROM object_recipients AS r
+  WHERE r.object_ap_id = former_recipient_names.object_ap_id
+    AND r.recipient_ap_id = former_recipient_names.recipient_ap_id
+    AND r.type = 'to'
+);
+
+-- Every release removes an account's inbox, recipient rows, posts and follows
+-- when it deletes the account. Any of them older than the account row means the
+-- row was rebuilt (a restore or a repeated owner bootstrap), not reused: its
+-- creation time proves nothing, so leave everything addressed to it alone.
+DELETE FROM former_recipient_names
+WHERE recipient_ap_id IN (
+  SELECT a.ap_id FROM actors AS a
+  WHERE a.ap_id IN (SELECT recipient_ap_id FROM former_recipient_names)
+    AND (
+      EXISTS (
+        SELECT 1 FROM inbox AS i WHERE i.actor_ap_id = a.ap_id
+          AND julianday(i.created_at) < julianday(a.created_at, '-1 minutes')
+      )
+      OR EXISTS (
+        SELECT 1 FROM object_recipients AS r WHERE r.recipient_ap_id = a.ap_id
+          AND julianday(r.created_at) < julianday(a.created_at, '-1 minutes')
+      )
+      OR EXISTS (
+        SELECT 1 FROM objects AS own WHERE own.attributed_to = a.ap_id
+          AND julianday(own.published) < julianday(a.created_at, '-1 minutes')
+      )
+      OR EXISTS (
+        SELECT 1 FROM follows AS f
+        WHERE (f.follower_ap_id = a.ap_id OR f.following_ap_id = a.ap_id)
+          AND julianday(f.created_at) < julianday(a.created_at, '-1 minutes')
       )
     )
-  );
+);
 
 -- An account deletion in progress owns its objects; its write fence would
 -- refuse the update and these rows are about to be removed.

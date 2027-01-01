@@ -3,7 +3,10 @@ import { eq } from "drizzle-orm";
 import {
   accountDeletions,
   accountDeletionTargets,
+  activities,
   actors,
+  follows,
+  inbox,
   objectRecipients,
   objects,
 } from "../../db/index.ts";
@@ -61,7 +64,9 @@ test("0044 closes earlier messages to a reused name and keeps everything else", 
   const { db, client } = await fixture();
   try {
     const rows = [
-      note("old-dm", [id("revived")]),
+      // Nothing stored tells this apart from a message whose recipient row was
+      // never written, so it stays with the current account.
+      note("no-row-dm", [id("revived")]),
       note("old-recreated-dm", [id("recreated")]),
       note("old-mention", [`${id("author")}/followers`], {
         visibility: "followers",
@@ -111,12 +116,11 @@ test("0044 closes earlier messages to a reused name and keeps everything else", 
         .map((row) => [row.content, row]),
     );
     expect([...changed.keys()].sort()).toEqual([
-      "old-dm",
       "old-mention",
       "old-recreated-dm",
     ]);
-    expect(changed.get("old-dm")!.toJson).toBe(
-      JSON.stringify([`${id("revived")}#former`]),
+    expect(changed.get("old-recreated-dm")!.toJson).toBe(
+      JSON.stringify([`${id("recreated")}#former`]),
     );
     expect(changed.get("old-mention")!.ccJson).toBe(
       JSON.stringify([id("steady"), `${id("recreated")}#former`, REMOTE]),
@@ -136,10 +140,10 @@ test("0044 closes earlier messages to a reused name and keeps everything else", 
         after.find((row) => row.content === name)!,
         id(viewer),
       );
-    expect(await reads("old-dm", "revived")).toBe(false);
+    expect(await reads("no-row-dm", "revived")).toBe(true);
     expect(await reads("old-recreated-dm", "recreated")).toBe(false);
     expect(await reads("old-mention", "recreated")).toBe(false);
-    expect(await reads("old-dm", "author")).toBe(true);
+    expect(await reads("old-recreated-dm", "author")).toBe(true);
     expect(await reads("old-mention", "steady")).toBe(true);
     expect(await reads("current-dm", "revived")).toBe(true);
     expect(await reads("steady-dm", "steady")).toBe(true);
@@ -161,12 +165,191 @@ test("0044 closes earlier messages to a reused name and keeps everything else", 
   }
 });
 
+/** Runs 0044 and returns the content of every object it changed. */
+async function changedBy(
+  { db, client }: Awaited<ReturnType<typeof fixture>>,
+  rows: ReturnType<typeof note>[],
+) {
+  for (const row of rows) await db.insert(objects).values(row);
+  await client.executeMultiple(await readMigration(MIGRATION));
+  const after = await db.select().from(objects);
+  return rows
+    .filter((row) => {
+      const now = after.find((candidate) => candidate.apId === row.apId)!;
+      return now.toJson !== row.toJson || now.ccJson !== (row.ccJson ?? "[]");
+    })
+    .map((row) => row.content)
+    .sort();
+}
+
+const receipt = (name: string, createdAt: string) => ({
+  apId: `https://remote.example.test/activities/${name}`,
+  type: "Create",
+  actorApId: REMOTE,
+  objectApId: note(name, []).apId,
+  rawJson: "{}",
+  direction: "inbound",
+  createdAt,
+});
+
+test("0044 keeps delivered messages that older releases stored without a recipient row", async () => {
+  const fx = await fixture();
+  const { db, client } = fx;
+  try {
+    // v1.0.0 logged a failed recipient insert and still delivered; through
+    // v1.2.6 the message and its recipient row were separate writes; a deletion
+    // that stopped half-way removed the rows of an account that still exists.
+    await db
+      .insert(activities)
+      .values([
+        receipt("delivered-without-row", "2026-03-01 00:00:00"),
+        receipt("remote-without-row", "2026-03-01 00:00:00.000"),
+      ]);
+    expect(
+      await changedBy(fx, [
+        note("delivered-without-row", [id("steady")]),
+        note("conversation-reply-without-row", [id("steady")]),
+        note("remote-without-row", [id("steady")], {
+          attributedTo: REMOTE,
+          isLocal: 0,
+          published: "2020-01-01T00:00:00.000Z",
+        }),
+      ]),
+    ).toEqual([]);
+  } finally {
+    client.close();
+  }
+});
+
+test("0044 compares instants, not the two stored timestamp formats", async () => {
+  const fx = await fixture();
+  const { db, client } = fx;
+  try {
+    const set = (name: string, createdAt: string) =>
+      db
+        .update(actors)
+        .set({ createdAt })
+        .where(eq(actors.apId, id(name)));
+    await set("steady", "2026-06-01T08:00:00.000Z");
+    await set("recreated", "2026-06-01 08:00:00.000");
+    await set("revived", "not a time");
+    expect(
+      await changedBy(fx, [
+        // Later the same day, although ' ' sorts before 'T'.
+        note("same-day-after", [id("steady")], {
+          published: "2026-06-01 09:00:00",
+        }),
+        note("same-day-before", [id("recreated")], {
+          published: "2026-06-01T07:00:00.000Z",
+        }),
+        // Within the allowance for two clocks that disagree slightly.
+        note("clock-skew", [id("recreated")], {
+          published: "2026-06-01T07:59:30.000Z",
+        }),
+        note("unreadable-time", [id("revived")]),
+      ]),
+    ).toEqual(["same-day-before"]);
+  } finally {
+    client.close();
+  }
+});
+
+// Every deletion path removes these rows, so one that is older than the account
+// row means the row was rebuilt (restore, owner bootstrap), not reused.
+for (const trace of ["inbox", "recipient", "post", "follow"] as const) {
+  test(`0044 leaves a rebuilt account alone when its earlier ${trace} remains`, async () => {
+    const fx = await fixture();
+    const { db, client } = fx;
+    const createdAt = "2026-02-01 00:00:00";
+    try {
+      const rows = [
+        note("before-rebuild", [id("recreated")]),
+        note("mention-before-rebuild", [id("recreated")], {
+          conversation: null,
+        }),
+      ];
+      if (trace === "post")
+        rows.push(
+          note("own-post", [REMOTE], { attributedTo: id("recreated") }),
+        );
+      if (trace === "follow")
+        await db.insert(follows).values({
+          followerApId: id("recreated"),
+          followingApId: REMOTE,
+          status: "accepted",
+          createdAt,
+        });
+      if (trace === "inbox") {
+        await db.insert(activities).values(receipt("other", createdAt));
+        await db.insert(inbox).values({
+          actorApId: id("recreated"),
+          activityApId: receipt("other", createdAt).apId,
+          createdAt,
+        });
+      }
+      if (trace === "recipient") {
+        await db.insert(objects).values(note("other", [id("recreated")]));
+        await db.insert(objectRecipients).values({
+          objectApId: note("other", []).apId,
+          recipientApId: id("recreated"),
+          type: "to",
+          createdAt,
+        });
+      }
+      expect(await changedBy(fx, rows)).toEqual([]);
+    } finally {
+      client.close();
+    }
+  });
+}
+
+test("0044 uses the local receipt time of a remote conversation message", async () => {
+  const fx = await fixture();
+  const { db, client } = fx;
+  try {
+    const remote = { attributedTo: REMOTE, isLocal: 0 };
+    const to = [id("recreated")];
+    await db
+      .insert(activities)
+      .values([
+        receipt("received-before", "2026-03-01 00:00:00.000"),
+        receipt("received-after", "2026-07-01 00:00:00.000"),
+        receipt("readdressed", "2026-03-01 00:00:00.000"),
+        receipt("not-a-conversation", "2026-03-01 00:00:00.000"),
+      ]);
+    await db.insert(objects).values(note("readdressed", to, remote));
+    // An Update that addresses the current account writes its recipient row.
+    await db.insert(objectRecipients).values({
+      objectApId: note("readdressed", []).apId,
+      recipientApId: id("recreated"),
+      type: "to",
+      createdAt: "2026-07-02 00:00:00.000",
+    });
+    expect(
+      await changedBy(fx, [
+        note("received-before", to, remote),
+        note("received-after", to, remote),
+        note("no-receipt", to, remote),
+        note("not-a-conversation", to, { ...remote, conversation: null }),
+      ]),
+    ).toEqual(["received-before"]);
+    const kept = await db
+      .select()
+      .from(objects)
+      .where(eq(objects.content, "readdressed"))
+      .get();
+    expect(kept!.toJson).toBe(JSON.stringify(to));
+  } finally {
+    client.close();
+  }
+});
+
 test("0044 applies while an account deletion holds its write fence", async () => {
   const { db, client } = await fixture();
   try {
     await db
       .insert(objects)
-      .values([note("fenced", [id("revived")]), note("open", [REMOTE])]);
+      .values([note("fenced", [id("recreated")]), note("open", [REMOTE])]);
     await db.insert(accountDeletions).values({
       id: "op",
       rootActorApId: id("author"),
@@ -194,7 +377,7 @@ test("0044 applies while an account deletion holds its write fence", async () =>
       .from(objects)
       .where(eq(objects.content, "fenced"))
       .get();
-    expect(row!.toJson).toBe(JSON.stringify([id("revived")]));
+    expect(row!.toJson).toBe(JSON.stringify([id("recreated")]));
   } finally {
     client.close();
   }
