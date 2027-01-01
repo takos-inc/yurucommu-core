@@ -2,10 +2,21 @@ import { expect, test } from "bun:test";
 import { Hono } from "hono";
 
 import { assertSpyCalls, spy, stub } from "#test/mock";
+import type { Database } from "../../../db/index.ts";
 import { requireBearerAuth } from "../../middleware/bearer-auth.ts";
+import type { Env, Variables } from "../../types.ts";
+import {
+  accessTokenInfo,
+  createSignedInDb,
+  SUBJECT,
+} from "../helpers/oidc-person.ts";
 
-function createApp() {
-  const app = new Hono();
+function createApp(db?: Database) {
+  const app = new Hono<{ Bindings: Env; Variables: Variables }>();
+  app.use("*", async (c, next) => {
+    if (db) c.set("db", db);
+    await next();
+  });
   app.post("/deploy", requireBearerAuth("apps:deploy"), (c) => {
     const token = c.get("oauthToken");
     expect(token).toBeTruthy();
@@ -39,16 +50,11 @@ test("requireBearerAuth fails closed when Accounts OIDC config is missing", asyn
 });
 
 test("requireBearerAuth introspects against the configured Accounts issuer", async () => {
-  const app = createApp();
+  const app = createApp(await createSignedInDb());
   const fetchImpl = spy((_input: string | URL | Request) =>
     Promise.resolve(
       new Response(
-        JSON.stringify({
-          active: true,
-          scope: "apps:deploy repos:read",
-          sub: "user-1",
-          client_id: "takos-client",
-        }),
+        JSON.stringify(accessTokenInfo({ scope: "apps:deploy repos:read" })),
         {
           status: 200,
           headers: { "Content-Type": "application/json" },
@@ -72,7 +78,7 @@ test("requireBearerAuth introspects against the configured Accounts issuer", asy
     );
 
     expect(res.status).toEqual(200);
-    expect(await res.json()).toEqual({ sub: "user-1" });
+    expect(await res.json()).toEqual({ sub: SUBJECT });
     assertSpyCalls(fetchImpl, 1);
     expect(String(fetchImpl.calls[0].args[0])).toContain(
       "https://accounts.example.com/oauth/introspect",
@@ -83,7 +89,7 @@ test("requireBearerAuth introspects against the configured Accounts issuer", asy
 });
 
 test("requireBearerAuth bounds a stalled introspection request", async () => {
-  const app = createApp();
+  const app = createApp(await createSignedInDb());
   let observedSignal: AbortSignal | undefined;
   const fetchImpl = spy(
     (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {

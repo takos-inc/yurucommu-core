@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { ASSET_RESPONSE_MIME_TYPES } from "../lib/asset-response-mime.ts";
 import type { Env, Variables } from "../types.ts";
-import { requireBearerAuth } from "../middleware/bearer-auth.ts";
+import { isSafeSubject, requireBearerAuth } from "../middleware/bearer-auth.ts";
 import { rateLimit, RateLimitConfigs } from "../middleware/rate-limit.ts";
 
 type AppEnv = { Bindings: Env; Variables: Variables };
@@ -110,6 +110,16 @@ function createHostedHeaders(
   return headers;
 }
 
+/**
+ * The one place that turns a subject and an app name into a storage prefix.
+ * The same string, below the origin, is the app's public path.
+ */
+function hostedAppPrefix(subject: string, appName: string): string | null {
+  return isSafeSubject(subject) && /^[a-zA-Z0-9_-]{1,64}$/.test(appName)
+    ? `hosted/${subject}/${appName}/`
+    : null;
+}
+
 // Deploy API (mounted at /api/apps)
 
 export const appsApiRoutes = new Hono<AppEnv>();
@@ -123,8 +133,10 @@ appsApiRoutes.post(
     const appName = c.req.param("name");
     const token = c.get("oauthToken")!;
 
-    // Validate app name: alphanumeric, hyphens, underscores only
-    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(appName)) {
+    // The token's subject is already safe, so only the app name can be refused:
+    // alphanumeric, hyphens, underscores only
+    const appPrefix = hostedAppPrefix(token.sub, appName);
+    if (!appPrefix) {
       return c.json(
         {
           error: "invalid_request",
@@ -172,7 +184,6 @@ appsApiRoutes.post(
       content?: unknown;
       contentType?: unknown;
     }>;
-    const appPrefix = `hosted/${token.sub}/${appName}/`;
 
     const results: Array<{ path: string; status: string }> = [];
 
@@ -254,7 +265,7 @@ appsApiRoutes.post(
     }
 
     const appUrl = c.env.APP_URL ?? `https://${new URL(c.req.url).host}`;
-    const deployedUrl = `${appUrl}/hosted/${token.sub}/${appName}/`;
+    const deployedUrl = `${appUrl}/${appPrefix}`;
 
     return c.json({ url: deployedUrl, files: results.length });
   },
@@ -265,12 +276,15 @@ appsApiRoutes.post(
 export const appsServeRoutes = new Hono<AppEnv>();
 
 appsServeRoutes.get("/:clientId/:appName/*", async (c) => {
-  const clientId = c.req.param("clientId");
-  const appName = c.req.param("appName");
+  const appPrefix = hostedAppPrefix(
+    c.req.param("clientId"),
+    c.req.param("appName"),
+  );
+  if (!appPrefix) return c.json({ error: "not_found" }, 404);
 
   // Extract the wildcard path after /:clientId/:appName/
   const url = new URL(c.req.url);
-  const prefix = `/hosted/${clientId}/${appName}/`;
+  const prefix = `/${appPrefix}`;
   let filePath = url.pathname.startsWith(prefix)
     ? url.pathname.slice(prefix.length)
     : "";
@@ -284,7 +298,7 @@ appsServeRoutes.get("/:clientId/:appName/*", async (c) => {
     return c.json({ error: "forbidden" }, 403);
   }
 
-  const r2Key = `hosted/${clientId}/${appName}/${filePath}`;
+  const r2Key = `${appPrefix}${filePath}`;
 
   const media = c.env.MEDIA;
   if (!media) {
@@ -309,7 +323,7 @@ appsServeRoutes.get("/:clientId/:appName/*", async (c) => {
 
   // SPA fallback: serve index.html for paths without a file extension
   if (!filePath.includes(".")) {
-    const indexKey = `hosted/${clientId}/${appName}/index.html`;
+    const indexKey = `${appPrefix}index.html`;
     const indexObject = await media.get(indexKey);
     if (indexObject) {
       const headers = createHostedHeaders(
@@ -326,7 +340,10 @@ appsServeRoutes.get("/:clientId/:appName/*", async (c) => {
 
 // Redirect /hosted/:clientId/:appName → /hosted/:clientId/:appName/
 appsServeRoutes.get("/:clientId/:appName", async (c) => {
-  const clientId = c.req.param("clientId");
-  const appName = c.req.param("appName");
-  return c.redirect(`/hosted/${clientId}/${appName}/`, 301);
+  const appPrefix = hostedAppPrefix(
+    c.req.param("clientId"),
+    c.req.param("appName"),
+  );
+  if (!appPrefix) return c.json({ error: "not_found" }, 404);
+  return c.redirect(`/${appPrefix}`, 301);
 });

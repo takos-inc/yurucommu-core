@@ -1,7 +1,23 @@
 import { expect, test } from "bun:test";
 
-import { stub } from "#test/mock";
+import { eq } from "drizzle-orm";
+import { assertSpyCalls, spy, stub } from "#test/mock";
+import {
+  accountDeletions,
+  accountDeletionTargets,
+  actors,
+  takosumiOidcIssuer,
+  type Database,
+} from "../../../db/index.ts";
 import { createYurucommuBackendApp } from "../../index.ts";
+import { createTestDb } from "../helpers/d1-semantics.ts";
+import {
+  accessTokenInfo,
+  CLIENT_ID,
+  createSignedInDb,
+  ISSUER,
+  SUBJECT,
+} from "../helpers/oidc-person.ts";
 
 class MemoryR2ObjectBody {
   readonly httpEtag = "mock-etag";
@@ -71,6 +87,10 @@ class MemoryR2Bucket {
     if (!object) return null;
     return new MemoryR2ObjectBody(object.bytes, object.contentType);
   }
+
+  keys(): string[] {
+    return [...this.objects.keys()];
+  }
 }
 
 function createEnv(media: MemoryR2Bucket) {
@@ -92,25 +112,22 @@ function createEnv(media: MemoryR2Bucket) {
   } as never;
 }
 
-test("apps deploy accepts cookie-less bearer requests without Origin", async () => {
-  const app = createYurucommuBackendApp();
+/** Deploy one file with a token that the sign-in service describes as `info`. */
+async function deploy(
+  db: Database,
+  info: unknown,
+  options: {
+    env?: Record<string, string>;
+    file?: Record<string, unknown>;
+  } = {},
+) {
   const media = new MemoryR2Bucket();
-  const fetchStub = stub(globalThis, "fetch", () =>
-    Promise.resolve(
-      new Response(
-        JSON.stringify({
-          active: true,
-          scope: "apps:deploy",
-          sub: "client-1",
-          client_id: "takos-client",
-        }),
-        { headers: { "Content-Type": "application/json" } },
-      ),
-    ),
+  const introspect = spy((_input: string | URL | Request) =>
+    Promise.resolve(Response.json(info)),
   );
-
+  const fetchStub = stub(globalThis, "fetch", introspect);
   try {
-    const res = await app.fetch(
+    const response = await createYurucommuBackendApp().fetch(
       new Request("https://test.local/api/apps/demo/deploy", {
         method: "POST",
         headers: {
@@ -123,21 +140,221 @@ test("apps deploy accepts cookie-less bearer requests without Origin", async () 
               path: "index.html",
               content: btoa("<!doctype html><script src='/api/x'></script>"),
               contentType: "text/html; charset=utf-8",
+              ...options.file,
             },
           ],
         }),
       }),
-      createEnv(media),
+      {
+        ...(createEnv(media) as Record<string, unknown>),
+        DB_INSTANCE: db,
+        ...options.env,
+      } as never,
     );
-
-    expect(res.status).toEqual(200);
-    expect(await res.json()).toEqual({
-      url: "https://test.local/hosted/client-1/demo/",
-      files: 1,
-    });
-    expect(await media.get("hosted/client-1/demo/index.html")).toBeTruthy();
+    return { response, media, introspect };
   } finally {
     fetchStub.restore();
+  }
+}
+
+async function expectRefused(
+  result: Awaited<ReturnType<typeof deploy>>,
+  status: number,
+  error: string,
+) {
+  expect(result.response.status).toBe(status);
+  expect(await result.response.json()).toMatchObject({ error });
+  expect(result.media.keys()).toEqual([]);
+}
+
+test("apps deploy accepts cookie-less bearer requests without Origin", async () => {
+  const db = await createSignedInDb();
+  for (const info of [
+    accessTokenInfo(),
+    accessTokenInfo({ iss: `${ISSUER}/` }),
+    accessTokenInfo({ aud: ["https://other.example", CLIENT_ID] }),
+  ]) {
+    const { response, media } = await deploy(db, info);
+    expect(response.status).toEqual(200);
+    expect(await response.json()).toEqual({
+      url: `https://test.local/hosted/${SUBJECT}/demo/`,
+      files: 1,
+    });
+    expect(media.keys()).toEqual([`hosted/${SUBJECT}/demo/index.html`]);
+  }
+});
+
+test("a deployed app is served from the URL that the deploy returned", async () => {
+  const db = await createSignedInDb();
+  const { response, media } = await deploy(db, accessTokenInfo());
+  const { url } = (await response.json()) as { url: string };
+  const served = await createYurucommuBackendApp().fetch(
+    new Request(url),
+    createEnv(media),
+  );
+  expect(served.status).toBe(200);
+  expect(await served.text()).toContain("<!doctype html>");
+});
+
+test.each([
+  ["another client", { client_id: "other-client", aud: "other-client" }],
+  ["another audience", { aud: "https://other.example" }],
+  ["another client for this audience", { client_id: "other-client" }],
+  ["no client", { client_id: undefined }],
+  ["no audience", { aud: undefined }],
+  [
+    "a personal access token",
+    {
+      token_use: "personal_access",
+      iss: ISSUER,
+      client_id: "takosumi-accounts-pat",
+      aud: undefined,
+    },
+  ],
+  ["a refresh token", { token_use: "refresh_token" }],
+  ["another issuer", { iss: "https://elsewhere.example.com" }],
+  ["an unusable issuer", { iss: 1 }],
+  ["an inactive token", { active: false }],
+  ["a token without a usable state", { active: "false" }],
+] as const)("apps deploy refuses %s", async (_name, overrides) => {
+  const db = await createSignedInDb();
+  await expectRefused(
+    await deploy(db, accessTokenInfo(overrides)),
+    401,
+    "invalid_token",
+  );
+});
+
+test("apps deploy refuses a token without the deploy scope", async () => {
+  const db = await createSignedInDb();
+  for (const scope of ["openid", "apps:deploy:read", undefined])
+    await expectRefused(
+      await deploy(db, accessTokenInfo({ scope })),
+      403,
+      "insufficient_scope",
+    );
+});
+
+test("apps deploy trusts only the issuer that this instance's people signed in with", async () => {
+  const db = await createSignedInDb();
+  const changed = await deploy(db, accessTokenInfo(), {
+    env: { OIDC_ISSUER_URL: "https://elsewhere.example.com" },
+  });
+  await expectRefused(changed, 403, "oidc_issuer_unavailable");
+  // Neither the token nor the client secret leaves the instance.
+  assertSpyCalls(changed.introspect, 0);
+});
+
+test("apps deploy never chooses the issuer of an instance without a sign-in", async () => {
+  const { db } = await createTestDb();
+  await expectRefused(
+    await deploy(db, accessTokenInfo()),
+    403,
+    "oidc_issuer_unavailable",
+  );
+  expect(await db.select().from(takosumiOidcIssuer)).toEqual([]);
+});
+
+test("apps deploy refuses a subject that has no account on this instance", async () => {
+  const db = await createSignedInDb();
+  const before = await db.select().from(actors);
+  for (const sub of ["tsub_someone-else", "takos", `takos:${SUBJECT}`])
+    expect((await deploy(db, accessTokenInfo({ sub }))).media.keys()).toEqual(
+      [],
+    );
+  await expectRefused(
+    await deploy(db, accessTokenInfo({ sub: "tsub_someone-else" }), {
+      // These settings admit a first sign-in. They do not replace one.
+      env: {
+        OIDC_OWNER_SUB: "tsub_someone-else",
+        OIDC_ALLOWED_SUBS: "takos:tsub_someone-else",
+      },
+    }),
+    403,
+    "forbidden",
+  );
+  expect(await db.select().from(actors)).toEqual(before);
+});
+
+test("apps deploy refuses a deleted account and one that is being deleted", async () => {
+  const deleted = await createSignedInDb();
+  await deleted.update(actors).set({ deletedAt: new Date().toISOString() });
+  await expectRefused(
+    await deploy(deleted, accessTokenInfo()),
+    403,
+    "forbidden",
+  );
+
+  const deleting = await createSignedInDb();
+  const person = await deleting
+    .select()
+    .from(actors)
+    .where(eq(actors.takosUserId, `takos:${SUBJECT}`))
+    .get();
+  if (!person) throw new Error("missing fixture person");
+  await deleting.insert(accountDeletions).values({
+    id: "deletion",
+    rootActorApId: person.apId,
+    rootPublicKeyPem: person.publicKeyPem,
+    workerToken: "worker",
+    leaseExpiresAt: "2000-01-01T00:00:00.000Z",
+  });
+  await deleting.insert(accountDeletionTargets).values({
+    actorApId: person.apId,
+    operationId: "deletion",
+    publicKeyPem: person.publicKeyPem,
+    followersUrl: person.followersUrl,
+    deleteActivityApId: "https://test.local/ap/activities/delete",
+    cascadeComplete: false,
+  });
+  const refused = await deploy(deleting, accessTokenInfo());
+  expect(refused.response.status).toBe(409);
+  expect(refused.media.keys()).toEqual([]);
+});
+
+test.each([
+  "",
+  ".",
+  "..",
+  "../demo",
+  "a/b",
+  "a\\b",
+  "a b",
+  "a%2Fb",
+  "a?b",
+  "a#b",
+  "a\u0000b",
+  "x".repeat(256),
+])("apps deploy refuses the unsafe subject %j", async (sub) => {
+  // The subject has an account here, so only its form can refuse it.
+  const db = await createSignedInDb(sub);
+  await expectRefused(
+    await deploy(db, accessTokenInfo({ sub })),
+    401,
+    "invalid_token",
+  );
+});
+
+test("apps deploy refuses a token without a subject", async () => {
+  const db = await createSignedInDb("undefined");
+  for (const sub of [undefined, null, 1])
+    await expectRefused(
+      await deploy(db, accessTokenInfo({ sub })),
+      401,
+      "invalid_token",
+    );
+});
+
+test("hosted files are read only for a safe subject and app name", async () => {
+  const media = new MemoryR2Bucket();
+  await media.put("hosted/a/b/demo/index.html", "nested");
+  await media.put("hosted/a/b c/index.html", "spaced");
+  for (const path of ["a%2Fb/demo/", "a/b%20c/", "a%2Fb/demo", "a/b%20c"]) {
+    const response = await createYurucommuBackendApp().fetch(
+      new Request(`https://test.local/hosted/${path}`),
+      createEnv(media),
+    );
+    expect(response.status).toBe(404);
   }
 });
 
@@ -320,43 +537,17 @@ test("hosted XML, XHTML, SVG, and arbitrary content types receive sandbox CSP wi
 });
 
 test("apps deploy rejects control characters in file contentType", async () => {
-  const app = createYurucommuBackendApp();
-  const media = new MemoryR2Bucket();
-  const fetchStub = stub(globalThis, "fetch", () =>
-    Promise.resolve(
-      new Response(
-        JSON.stringify({
-          active: true,
-          scope: "apps:deploy",
-          sub: "client-1",
-          client_id: "takos-client",
-        }),
-        { headers: { "Content-Type": "application/json" } },
-      ),
-    ),
+  const { response, media } = await deploy(
+    await createSignedInDb(),
+    accessTokenInfo(),
+    {
+      file: {
+        path: "evil.xml",
+        content: btoa("<x/>"),
+        contentType: "application/xml\r\nX-Injected: 1",
+      },
+    },
   );
-  try {
-    const res = await app.fetch(
-      new Request("https://test.local/api/apps/demo/deploy", {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer service-token",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          files: [
-            {
-              path: "evil.xml",
-              content: btoa("<x/>"),
-              contentType: "application/xml\r\nX-Injected: 1",
-            },
-          ],
-        }),
-      }),
-      createEnv(media),
-    );
-    expect(res.status).toBe(400);
-  } finally {
-    fetchStub.restore();
-  }
+  expect(response.status).toBe(400);
+  expect(media.keys()).toEqual([]);
 });
