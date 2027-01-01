@@ -8,9 +8,11 @@ import {
   communities,
   communityInvites,
   communityJoinRequests,
+  communityMembers,
   deliveryQueue,
   follows,
   inbox,
+  mediaUploads,
   objectRecipients,
   objects,
   reports,
@@ -20,6 +22,7 @@ import {
 import { createYurucommuBackendApp } from "../../public.ts";
 import { generateKeyPair, signRequest } from "../../lib/ap-signing.ts";
 import { hashSessionIdForEnv } from "../../lib/crypto.ts";
+import { checkMediaAuthorization } from "../../lib/media-read-access.ts";
 import { Bulkhead, upsertDeliveryJob } from "../../lib/delivery/queue.ts";
 import { processDeliverEndpoint } from "../../lib/delivery/queue-delivery.ts";
 import type { DeliveryQueueMessageV1 } from "../../lib/delivery/types.ts";
@@ -639,6 +642,220 @@ describe("registering a freed handle starts without relationships", () => {
       session,
     });
     expect(res.status).toBe(404);
+  });
+});
+
+describe("registering a freed handle does not open what was addressed to the previous account", () => {
+  const MEDIA_KEY = `uploads/${"c".repeat(64)}.png`;
+
+  /** Private content that names alice, written through the product's own routes. */
+  async function addressedWorld() {
+    const w = await world();
+    const bob = await w.signIn(w.bob.apId);
+    const sent = await w.call(
+      `/api/dm/user/${encodeURIComponent(w.alice.apId)}/messages`,
+      { session: bob, body: { content: "for the first alice" } },
+    );
+    expect(sent.status).toBe(201);
+    const posted: string[] = [];
+    for (const visibility of ["followers", "direct"]) {
+      const res = await w.call("/api/posts", {
+        session: bob,
+        body: { content: "@alice private note", visibility },
+      });
+      expect(res.status).toBe(200);
+      posted.push(((await res.json()) as { ap_id: string }).ap_id);
+    }
+    const remoteId = "https://remote.example/notes/private";
+    const remote = await w.federate("/ap/users/alice/inbox", {
+      type: "Create",
+      to: [w.alice.apId],
+      object: {
+        id: remoteId,
+        type: "Note",
+        attributedTo: MALLORY,
+        content: "remote, for the first alice",
+        published: new Date().toISOString(),
+        to: [w.alice.apId],
+      },
+    });
+    expect(remote.status).toBe(202);
+    const dm = await w.db
+      .select()
+      .from(objects)
+      .where(
+        and(
+          eq(objects.attributedTo, w.bob.apId),
+          eq(objects.content, "for the first alice"),
+        ),
+      )
+      .get();
+    // The attachment of a message follows the message's own readers.
+    await w.db.insert(mediaUploads).values({
+      id: "media-1",
+      r2Key: MEDIA_KEY,
+      uploaderApId: w.bob.apId,
+      contentType: "image/png",
+      size: 1,
+    });
+    await w.db
+      .update(objects)
+      .set({ attachmentsJson: JSON.stringify([{ r2_key: MEDIA_KEY }]) })
+      .where(eq(objects.apId, dm!.apId));
+    return { ...w, bobSession: bob, ids: [dm!.apId, ...posted, remoteId] };
+  }
+
+  async function readable(w: World, ids: string[], viewer: string) {
+    const session = await w.signIn(viewer);
+    const open: string[] = [];
+    for (const id of ids) {
+      const path = `/api/posts/${encodeURIComponent(id)}`;
+      if ((await w.call(path, { session })).status === 200) open.push(id);
+      for (const [suffix, method] of [
+        ["/replies", "GET"],
+        ["/like", "POST"],
+        ["/bookmark", "POST"],
+      ] as const) {
+        const res = await w.call(`${path}${suffix}`, { session, method });
+        if (res.status < 300) open.push(`${id}${suffix}`);
+      }
+    }
+    const media = await checkMediaAuthorization(
+      w.db,
+      `/media/${MEDIA_KEY}`,
+      viewer,
+      MEDIA_KEY,
+    );
+    if (media.allowed) open.push("media");
+    return open;
+  }
+
+  const thread = async (w: World, session: string, other: string) => {
+    const res = await w.call(
+      `/api/dm/user/${encodeURIComponent(other)}/messages`,
+      { session },
+    );
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { messages: { content: string }[] }).messages
+      .map((message) => message.content)
+      .sort();
+  };
+
+  for (const reaped of [false, true]) {
+    test(`messages, posts and attachments stay closed (${reaped ? "after" : "before"} the tombstone is reaped)`, async () => {
+      const w = await addressedWorld();
+      const before = await readable(w, w.ids, w.alice.apId);
+      for (const id of [...w.ids, "media"]) expect(before).toContain(id);
+
+      await w.deleteAlice();
+      // An earlier release could have admitted the deleted id to a community.
+      const community = `${APP_URL}/ap/groups/closed`;
+      await w.db.insert(communities).values({
+        apId: community,
+        type: "Group",
+        preferredUsername: "closed",
+        name: "closed",
+        visibility: "private",
+        inbox: `${community}/inbox`,
+        outbox: `${community}/outbox`,
+        followersUrl: `${community}/followers`,
+        publicKeyPem: "PUB",
+        privateKeyPem: "PRIV",
+        createdBy: w.bob.apId,
+        memberCount: 2,
+      });
+      await w.db.insert(communityMembers).values([
+        { communityApId: community, actorApId: w.bob.apId, role: "owner" },
+        { communityApId: community, actorApId: w.alice.apId, role: "member" },
+      ]);
+      if (reaped)
+        await w.db.delete(actors).where(eq(actors.apId, w.alice.apId));
+
+      const next = await w.register("alice", "owner");
+      expect(next.apId).toBe(w.alice.apId);
+      expect(await readable(w, w.ids, next.apId)).toEqual([]);
+      const members = await w.db.select().from(communityMembers);
+      expect(members.map((member) => member.actorApId)).toEqual([w.bob.apId]);
+      // Removing the row by hand cascades to the membership, not to the count.
+      if (!reaped)
+        expect(
+          (
+            await w.db
+              .select()
+              .from(communities)
+              .where(eq(communities.apId, community))
+              .get()
+          )?.memberCount,
+        ).toBe(1);
+
+      // A replayed delivery of the old message does not re-open it either.
+      await w.federate("/ap/users/alice/inbox", {
+        type: "Create",
+        to: [next.apId],
+        object: {
+          id: w.ids.at(-1),
+          type: "Note",
+          attributedTo: MALLORY,
+          content: "remote, for the first alice",
+          to: [next.apId],
+        },
+      });
+      expect(await readable(w, w.ids, next.apId)).toEqual([]);
+
+      // The sender keeps everything, as a thread separate from the new account.
+      const contacts = await w.call("/api/dm/contacts", {
+        session: w.bobSession,
+      });
+      const { mutual_followers: peers } = (await contacts.json()) as {
+        mutual_followers: { ap_id: string }[];
+      };
+      expect(peers).toHaveLength(1);
+      const former = peers[0]!.ap_id;
+      expect(former).not.toBe(next.apId);
+      expect(await thread(w, w.bobSession, former)).toEqual([
+        "for the first alice",
+      ]);
+      expect(await thread(w, w.bobSession, next.apId)).toEqual([]);
+
+      // The new account is addressed and reads normally.
+      const hello = await w.call(
+        `/api/dm/user/${encodeURIComponent(next.apId)}/messages`,
+        { session: w.bobSession, body: { content: "for the second alice" } },
+      );
+      expect(hello.status).toBe(201);
+      expect(await thread(w, await w.signIn(next.apId), w.bob.apId)).toEqual([
+        "for the second alice",
+      ]);
+      expect(await thread(w, w.bobSession, former)).toEqual([
+        "for the first alice",
+      ]);
+    });
+  }
+
+  test("other recipients and similar handles are untouched", async () => {
+    const w = await world();
+    const alice2 = await w.register("alice2");
+    const id = `${APP_URL}/ap/objects/shared`;
+    await w.db.insert(objects).values({
+      apId: id,
+      attributedTo: w.bob.apId,
+      content: "shared",
+      visibility: "direct",
+      toJson: JSON.stringify([w.alice.apId, alice2.apId]),
+      ccJson: JSON.stringify([MALLORY]),
+    });
+    await w.deleteAlice();
+    await w.register("alice", "owner");
+    const row = await w.db
+      .select()
+      .from(objects)
+      .where(eq(objects.apId, id))
+      .get();
+    const to = JSON.parse(row!.toJson) as string[];
+    expect(to).toHaveLength(2);
+    expect(to[0]).not.toBe(w.alice.apId);
+    expect(to[1]).toBe(alice2.apId);
+    expect(row!.ccJson).toBe(JSON.stringify([MALLORY]));
   });
 });
 

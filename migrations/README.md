@@ -23,6 +23,26 @@ objects cannot pin local R2 blobs or block local media/account deletion. Apply
 before serving the corresponding engine with old writers closed; preserve state
 and repair forward rather than downgrading triggers.
 
+### Migration 0044 and reused names
+
+Registration keeps what was addressed to a deleted account separate from a new
+account under the same handle. Migration 0044 does this once for names reused
+before the upgrade. In direct and followers-only objects it changes only
+`to_json` / `cc_json`, from the account id to `<id>#former`, when the stored
+data shows that the current account was not the addressee: a conversation
+message without its local recipient row, or a local object published before the
+account was created. It deletes nothing. The author sees the old conversation
+as a separate thread. An installation where no name was reused is normally
+unchanged.
+
+Two cases cannot be told apart from a message to the current account and stay
+as they are: a mention in a post (not a conversation message) to an account
+that was re-registered before its old row was removed, and a remote mention
+outside a one-to-one conversation. The file reads every direct and
+followers-only object once. Apply it with the other numbered migrations; the
+engine also runs against a database without it. An older engine reads the
+renamed ids as unknown accounts, so a rollback does not reopen anything.
+
 ### Migration 0043 and Takosumi sign-in
 
 The earlier, unpublished candidate named `0042_takosumi_oidc_issuer.sql`

@@ -262,6 +262,7 @@ export async function createActor(
     const guarded = createGuardedDatabase(revivalDb, () =>
       admissionGuard(revivalDb, guard, () => new OwnerClaimConflictError()),
     );
+    const registeredAt = nowIso();
     await runBatch(guarded, [
       ...unregisteredActorRowDeleteStatements(guarded, apId),
       guarded.delete(sessions).where(eq(sessions.memberId, apId)),
@@ -287,6 +288,8 @@ export async function createActor(
           alsoKnownAsJson: "[]",
           movedTo: null,
           ownerActorApId: opts.ownerActorApId ?? null,
+          createdAt: registeredAt,
+          updatedAt: registeredAt,
           deletedAt: null,
         })
         .where(eq(actors.apId, apId)),
