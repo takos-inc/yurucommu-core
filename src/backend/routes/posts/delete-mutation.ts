@@ -12,24 +12,29 @@ import {
 } from "../../lib/object-delete-cascade.ts";
 import type { Env } from "../../types.ts";
 import { recomputeObjectReplyCount } from "../../lib/object-reply-count.ts";
+import { isGroupChatMessage } from "../../lib/community-visibility.ts";
 import {
   prepareDeletedPostFederation,
-  type DeletedPostFederationInput,
-  type PreparedDeletedPostFederation,
+  type FederatedPost,
+  type PreparedPostChangeFederation,
 } from "./federation.ts";
 
-type DeletionPost = DeletedPostFederationInput["post"];
 type DeletionActor = { readonly ap_id: string };
 type DeleteCascade = Awaited<ReturnType<typeof prepareObjectDeleteCascade>>;
 
-/** Commit an authorized deletion before purging media and completing delivery. */
+/**
+ * Commit an authorized deletion before purging media and completing delivery.
+ * Returns false, without a change, for a group-chat message: it belongs to the
+ * community chat routes, which apply the community's read scope.
+ */
 export async function deleteAuthorizedPost(
   db: Database,
   request: { readonly env: Env },
   actor: DeletionActor,
-  post: DeletionPost,
+  post: FederatedPost,
   descriptorTiming: "eager" | "deferred",
-): Promise<void> {
+): Promise<boolean> {
+  if (await isGroupChatMessage(db, post)) return false;
   const [cascade, federation] = await Promise.all([
     prepareObjectDeleteCascade(db, post.apId, request.env.MEDIA),
     prepareDeletedPostFederation({
@@ -52,15 +57,16 @@ export async function deleteAuthorizedPost(
   // Read the purge binding only after the database has committed the removal.
   await purgeMediaBlobDeletionJobs(db, request.env.MEDIA, cascade.mediaKeys);
   await federation.complete();
+  return true;
 }
 
 /** Co-commit the cascade, delivery intents, post removal and counter repair. */
 function buildPostDeletionBatch(
   db: Database,
   actor: DeletionActor,
-  post: DeletionPost,
+  post: FederatedPost,
   cascade: DeleteCascade,
-  federation: PreparedDeletedPostFederation,
+  federation: PreparedPostChangeFederation,
   descriptorTiming: "eager" | "deferred",
 ): [D1Statement, ...D1Statement[]] {
   const objectExists = sql`EXISTS (SELECT 1 FROM ${objects} WHERE ${objects.apId} = ${post.apId})`;

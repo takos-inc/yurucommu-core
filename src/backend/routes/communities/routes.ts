@@ -40,6 +40,10 @@ import {
 import { reapReplacedMediaUrl } from "../../lib/object-delete-cascade.ts";
 import { hasForeignMediaReference } from "../../lib/media-ownership.ts";
 import { communityIconDeletionIntent } from "../../lib/media-deletion-claims.ts";
+import { endRemoteFollowsOfPrivateCommunities } from "../../lib/private-community-follows.ts";
+import { logger } from "../../lib/logger.ts";
+
+const log = logger.child({ component: "communities.routes" });
 
 /**
  * Narrow view over the concrete D1/libsql drizzle client's atomic batch API.
@@ -617,6 +621,20 @@ communitiesRouter.patch("/:identifier/settings", async (c) => {
 
   if (priorIconUrl && priorIconUrl !== updates.iconUrl) {
     await reapReplacedMediaUrl(db, priorIconUrl, actor.ap_id, c.env.MEDIA);
+  }
+
+  if (communityRequiresMembership(updates.visibility)) {
+    try {
+      await endRemoteFollowsOfPrivateCommunities(c.env, db, community.apId);
+    } catch (error) {
+      // The new visibility already applies to every delivery. The scheduled
+      // retention ends the follows that remain.
+      log.error("Failed to end the remote follows of a private community", {
+        event: "communities.private.end_follows_failed",
+        community: community.apId,
+        error,
+      });
+    }
   }
 
   return c.json({ success: true });

@@ -82,10 +82,12 @@ export function inboundCommunityAdmissionsSql(
  * Apply the same posting authority to every inbound community projection.
  *
  * Remote membership is an accepted Follow of the community Group; local
- * membership carries a role in community_members. A durable ban wins before
- * either representation. Keeping this decision in one helper prevents the
- * Group inbox and user-inbox Note/Story paths from drifting into different
- * definitions of who may inject content into a community feed.
+ * membership carries a role in community_members. A private community is not
+ * served as a Group, so a Follow that remains from its public time is not a
+ * membership. A durable ban wins before either representation. Keeping this
+ * decision in one helper prevents the Group inbox and user-inbox Note/Story
+ * paths from drifting into different definitions of who may inject content into
+ * a community feed.
  */
 export async function canActorPostToInboundCommunity(
   db: Database,
@@ -106,7 +108,12 @@ export async function canActorPostToInboundCommunity(
   ]);
   if (banned) return false;
 
-  const isMember = memberFollow?.status === "accepted" || Boolean(memberRow);
+  const acceptedFollowerApId =
+    memberFollow?.status === "accepted" &&
+    !communityRequiresMembership(community.visibility)
+      ? memberFollow.followerApId
+      : null;
+  const isMember = acceptedFollowerApId !== null || Boolean(memberRow);
   const role = memberRow?.role;
   const isManager = role === "owner" || role === "moderator";
   const policy = community.postPolicy || "members";
@@ -122,8 +129,7 @@ export async function canActorPostToInboundCommunity(
     visibility: community.visibility,
     postPolicy: community.postPolicy,
     actorApId,
-    acceptedFollowerApId:
-      memberFollow?.status === "accepted" ? memberFollow.followerApId : null,
+    acceptedFollowerApId,
     memberActorApId: memberRow ? actorApId : null,
     memberRole: role ?? null,
     membershipRequired:

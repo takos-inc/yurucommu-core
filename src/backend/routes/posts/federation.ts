@@ -16,6 +16,10 @@ import {
 } from "../../lib/ap-ids.ts";
 import { isSafeRemoteUrl } from "../../lib/ssrf.ts";
 import { toApAttachments } from "../../lib/activitypub-helpers.ts";
+import {
+  filterDeliveryAudience,
+  resolveDeliveryAudience,
+} from "../../lib/delivery/audience.ts";
 import { enqueueDeliveryToActor } from "../../lib/delivery/queue.ts";
 import { prepareDeliveryResolutionJobs } from "../../lib/delivery/resolution-outbox.ts";
 import { logger } from "../../lib/logger.ts";
@@ -227,7 +231,24 @@ export async function prepareCreatedPostFederation(
         now: published,
       });
 
-      for (const recipient of new Set(remoteRecipients)) {
+      const allowedRecipients =
+        remoteRecipients.length === 0
+          ? []
+          : await filterDeliveryAudience(
+              db,
+              await resolveDeliveryAudience(db, {
+                type: createActivity.type,
+                actorApId,
+                objectApId: postApId,
+                wire: createActivity,
+                object: {
+                  visibility,
+                  communityApId: community?.apId ?? null,
+                },
+              }),
+              [...new Set(remoteRecipients)],
+            );
+      for (const recipient of allowedRecipients) {
         try {
           await enqueueDeliveryToActor(env, createActivity.id, recipient);
         } catch (error) {
@@ -247,36 +268,47 @@ export async function prepareCreatedPostFederation(
   };
 }
 
-export type DeletedPostFederationInput = {
+/** The stored post that an edit or a deletion changes. */
+export type FederatedPost = {
+  apId: string;
+  inReplyTo: string | null;
+  visibility: string;
+  communityApId: string | null;
+  toJson: string;
+  ccJson: string;
+  audienceJson: string;
+};
+
+export type PreparedPostChangeFederation = {
+  readonly statements: readonly [D1Statement, ...D1Statement[]];
+  /** Best-effort Queue wakeups after the statements have committed. */
+  complete(): Promise<void>;
+};
+
+/**
+ * Prepare the Update or Delete of a stored post for the audience that the post
+ * had: the addressed actors, plus the community or the author's followers when
+ * the post was sent to one of them.
+ */
+export async function preparePostChangeFederation(input: {
   db: Database;
   env: Env;
-  actorApId: string;
-  post: {
-    apId: string;
-    inReplyTo: string | null;
-    visibility: string;
-    communityApId: string | null;
-    toJson: string;
-    ccJson: string;
+  activity: {
+    id: string;
+    type: "Update" | "Delete";
+    actor: string;
+    [key: string]: unknown;
   };
-};
-
-export type PreparedDeletedPostFederation = {
-  readonly statements: readonly [D1Statement, ...D1Statement[]];
-  complete(): Promise<string>;
-};
-
-/** Prepare a Tombstone Delete so its owner can co-commit local removal. */
-export async function prepareDeletedPostFederation(
-  input: DeletedPostFederationInput,
-): Promise<PreparedDeletedPostFederation> {
-  const { db, env, actorApId, post } = input;
+  post: FederatedPost;
+}): Promise<PreparedPostChangeFederation> {
+  const { db, env, activity, post } = input;
   const baseUrl = env.APP_URL;
-  const originalTo = safeJsonParse<string[]>(post.toJson, []);
-  const originalCc = safeJsonParse<string[]>(post.ccJson, []);
   const explicitRecipients = new Set<string>();
 
-  for (const iri of [...originalTo, ...originalCc]) {
+  for (const iri of [
+    ...safeJsonParse<string[]>(post.toJson, []),
+    ...safeJsonParse<string[]>(post.ccJson, []),
+  ]) {
     if (
       iri &&
       iri !== PUBLIC_COLLECTION &&
@@ -303,60 +335,52 @@ export async function prepareDeletedPostFederation(
     }
   }
 
-  const deleteActivity = {
-    "@context": "https://www.w3.org/ns/activitystreams",
-    id: activityApId(baseUrl, generateId()),
-    type: "Delete",
-    actor: actorApId,
-    to: originalTo,
-    cc: originalCc,
-    object: { id: post.apId, type: "Tombstone" },
-  };
+  const audience = await resolveDeliveryAudience(db, {
+    type: activity.type,
+    actorApId: activity.actor,
+    objectApId: post.apId,
+    wire: activity,
+    object: post,
+  });
+  const recipients = await filterDeliveryAudience(db, audience, [
+    ...explicitRecipients,
+  ]);
 
-  // Direct objects were never broadcast to followers. Persist their Delete for
-  // the ledger and send only to explicit recipients; follower fanout here would
-  // disclose the existence and id of a private object.
   let statements: readonly [D1Statement, ...D1Statement[]];
   let publish = async () => {};
-  if (post.visibility === "direct") {
-    // The Delete and its exact recipients must survive together with local
-    // removal. Queue wakeups remain trailing; a lost wakeup can then be repaired
-    // from the existing durable outbox without broadcasting to followers.
+  if (audience !== null && audience.memberOf.length === 0) {
+    // The post was sent to its addressed actors only. A fan-out here would
+    // disclose it. The activity and its exact recipients must survive together
+    // with the local change; a lost Queue wakeup is repaired from the durable
+    // outbox.
     const prepared = await prepareDeliveryResolutionJobs(
       db,
-      [...explicitRecipients].map((recipientActorApId) => ({
-        activityId: deleteActivity.id,
+      recipients.map((recipientActorApId) => ({
+        activityId: activity.id,
         recipientActorApId,
       })),
     );
     statements = [
       db.insert(activities).values({
-        apId: deleteActivity.id,
-        type: deleteActivity.type,
-        actorApId: deleteActivity.actor,
+        apId: activity.id,
+        type: activity.type,
+        actorApId: activity.actor,
         objectApId: post.apId,
-        rawJson: JSON.stringify(deleteActivity),
+        rawJson: JSON.stringify(activity),
         direction: "outbound",
       }) as D1Statement,
       ...prepared.statements,
     ];
-  } else if (post.communityApId) {
-    const prepared = await preparePersistAndFanoutToCommunity(
-      db,
-      env,
-      deleteActivity,
-      post.apId,
-      post.communityApId,
-    );
-    statements = prepared.statements;
-    publish = prepared.publish;
   } else {
-    const prepared = await preparePersistAndFanout(
-      db,
-      env,
-      deleteActivity,
-      post.apId,
-    );
+    const prepared = post.communityApId
+      ? await preparePersistAndFanoutToCommunity(
+          db,
+          env,
+          activity,
+          post.apId,
+          post.communityApId,
+        )
+      : await preparePersistAndFanout(db, env, activity, post.apId);
     statements = prepared.statements;
     publish = prepared.publish;
   }
@@ -365,20 +389,50 @@ export async function prepareDeletedPostFederation(
     statements,
     async complete() {
       await publish();
-      for (const recipient of explicitRecipients) {
+      for (const recipient of recipients) {
         try {
-          await enqueueDeliveryToActor(env, deleteActivity.id, recipient);
+          await enqueueDeliveryToActor(env, activity.id, recipient);
         } catch (error) {
-          log.error("Failed to enqueue explicit Delete delivery", {
-            event: "posts.delete.delivery_enqueue_failed",
-            activityId: deleteActivity.id,
+          log.error("Failed to enqueue explicit delivery of a post change", {
+            event: `posts.${activity.type.toLowerCase()}.delivery_enqueue_failed`,
+            activityId: activity.id,
             recipient,
             error,
           });
         }
       }
-
-      return deleteActivity.id;
     },
   };
+}
+
+/** Prepare a Tombstone Delete so its owner can co-commit local removal. */
+export async function prepareDeletedPostFederation(input: {
+  db: Database;
+  env: Env;
+  actorApId: string;
+  post: FederatedPost;
+}): Promise<PreparedPostChangeFederation> {
+  const { db, env, actorApId, post } = input;
+  const to = safeJsonParse<string[]>(post.toJson, []);
+  const cc = safeJsonParse<string[]>(post.ccJson, []);
+  return await preparePostChangeFederation({
+    db,
+    env,
+    post,
+    activity: {
+      "@context": "https://www.w3.org/ns/activitystreams",
+      id: activityApId(env.APP_URL, generateId()),
+      type: "Delete",
+      actor: actorApId,
+      // The object is gone when the queue checks the recipients, so a Delete
+      // of a community object must name the community itself. A Story has no
+      // stored addressing.
+      to:
+        to.length === 0 && cc.length === 0 && post.communityApId
+          ? [`${post.communityApId}/followers`]
+          : to,
+      cc,
+      object: { id: post.apId, type: "Tombstone" },
+    },
+  });
 }

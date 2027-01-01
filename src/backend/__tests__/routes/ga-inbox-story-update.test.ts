@@ -217,7 +217,10 @@ function storyUpdate(
   } as unknown as Activity;
 }
 
-async function seedCommunity(db: Database): Promise<void> {
+async function seedCommunity(
+  db: Database,
+  visibility: "public" | "private" = "private",
+): Promise<void> {
   const owner = "https://yuru.test/ap/users/owner";
   await seedActor(db, owner, "owner");
   await db.insert(communities).values({
@@ -227,7 +230,7 @@ async function seedCommunity(db: Database): Promise<void> {
     inbox: `${COMMUNITY_ID}/inbox`,
     outbox: `${COMMUNITY_ID}/outbox`,
     followersUrl: COMMUNITY_FOLLOWERS,
-    visibility: "private",
+    visibility,
     postPolicy: "members",
     publicKeyPem: "pub",
     privateKeyPem: "priv",
@@ -323,7 +326,7 @@ test("a Story arriving after an indexed reply reconstructs and repairs replyCoun
 test("Create(Story) resolves the exact outer-to community fanout emitted by Yurucommu", async () => {
   const db = await freshDb();
   await seedAlice(db);
-  await seedCommunity(db);
+  await seedCommunity(db, "public");
   await db.insert(follows).values({
     followerApId: ALICE,
     followingApId: COMMUNITY_ID,

@@ -26,6 +26,32 @@ export function isBoundedHttpActivityId(value: string): boolean {
 }
 
 /**
+ * The id that the peer knows a stored inbound Follow by. The ledger keeps an
+ * internal id as its key; the original envelope has the id that an Accept or a
+ * Reject must name.
+ */
+export function peerFollowActivityId(
+  requesterApId: string,
+  storedActivityApId: string,
+  rawJson: string | null | undefined,
+): string {
+  if (!rawJson) return storedActivityApId;
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    const wireId =
+      parsed && typeof parsed === "object"
+        ? (parsed as { id?: unknown }).id
+        : undefined;
+    return typeof wireId === "string" &&
+      isTrustedRemoteActivityId(wireId, requesterApId)
+      ? wireId
+      : storedActivityApId;
+  } catch {
+    return storedActivityApId;
+  }
+}
+
+/**
  * Return whether a peer-controlled Activity id is safe to reuse in an
  * outbound protocol reference.
  *

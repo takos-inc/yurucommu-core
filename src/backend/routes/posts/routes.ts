@@ -27,10 +27,6 @@ import {
   resolveAuthorWithCache,
   toPostRow,
 } from "./queries.ts";
-import {
-  preparePersistAndFanout,
-  preparePersistAndFanoutToCommunity,
-} from "./activity-fanout.ts";
 import { deriveContentTags } from "../../lib/post-mentions.ts";
 import {
   validateContentEdit,
@@ -42,7 +38,10 @@ import { loadActorInfoMap, requireActor } from "../actors-helpers.ts";
 import { preparePostInsertStatements } from "../../lib/post-insert.ts";
 import { checkCommunityPostPermission } from "../../lib/community-post-permission.ts";
 import { hasForeignMediaReference } from "../../lib/media-ownership.ts";
-import { communityReadableApIds } from "../../lib/community-visibility.ts";
+import {
+  communityReadableApIds,
+  isGroupChatMessage,
+} from "../../lib/community-visibility.ts";
 import { encodeFeedCursor, feedCursorWhere } from "../../lib/feed-cursor.ts";
 import {
   actorIsBlockedBy,
@@ -54,7 +53,10 @@ import {
 } from "../../lib/post-visibility.ts";
 import { logger } from "../../lib/logger.ts";
 import { excludeModeratedActors } from "../../lib/feed-exclude.ts";
-import { prepareCreatedPostFederation } from "./federation.ts";
+import {
+  prepareCreatedPostFederation,
+  preparePostChangeFederation,
+} from "./federation.ts";
 import { deleteAuthorizedPost } from "./delete-mutation.ts";
 
 const log = logger.child({ component: "posts.routes" });
@@ -496,6 +498,14 @@ posts.patch("/:id", async (c) => {
   if (post.attributedTo !== actor.ap_id) {
     return c.json({ error: "Forbidden" }, 403);
   }
+  // A group-chat message belongs to the community chat routes, and an author
+  // who can no longer read a community must not write new text into it.
+  if (
+    (await isGroupChatMessage(db, post)) ||
+    !(await canViewerReadObjectFull(db, post, actor.ap_id))
+  ) {
+    return c.json({ error: "Post not found" }, 404);
+  }
 
   // Validate content
   const contentCheck = validateContentEdit(body.content);
@@ -553,7 +563,7 @@ posts.patch("/:id", async (c) => {
   const updateActivity = {
     "@context": "https://www.w3.org/ns/activitystreams",
     id: activityApId(baseUrl, generateId()),
-    type: "Update",
+    type: "Update" as const,
     actor: actor.ap_id,
     to: updateTo,
     cc: updateCc,
@@ -582,18 +592,13 @@ posts.patch("/:id", async (c) => {
     },
   };
 
-  // A community-scoped post's Update must reach the COMMUNITY (the members who
-  // got the Create), NOT the author's personal followers — who never received
-  // the Create. Mirror the create path's community-vs-personal fan-out branch.
-  const preparedFanout = post.communityApId
-    ? await preparePersistAndFanoutToCommunity(
-        db,
-        c.env,
-        updateActivity,
-        post.apId,
-        post.communityApId,
-      )
-    : await preparePersistAndFanout(db, c.env, updateActivity, post.apId);
+  // The Update must reach those who got the Create, and nobody else.
+  const federation = await preparePostChangeFederation({
+    db,
+    env: c.env,
+    activity: updateActivity,
+    post,
+  });
 
   // The edited object and its outbound Update/fanout intent are one mutation.
   // If the durable intent cannot be stored, the old content/tags stay visible
@@ -604,9 +609,9 @@ posts.patch("/:id", async (c) => {
       .update(objects)
       .set(updateData)
       .where(eq(objects.apId, post.apId)) as D1Statement,
-    ...preparedFanout.statements,
+    ...federation.statements,
   ]);
-  await preparedFanout.publish();
+  await federation.complete();
 
   return c.json({
     success: true,
@@ -637,7 +642,9 @@ posts.delete("/:id", async (c) => {
     return c.json({ error: "Forbidden" }, 403);
   }
 
-  await deleteAuthorizedPost(db, c, actor, post, "eager");
+  if (!(await deleteAuthorizedPost(db, c, actor, post, "eager"))) {
+    return c.json({ error: "Post not found" }, 404);
+  }
 
   return c.json({ success: true });
 });

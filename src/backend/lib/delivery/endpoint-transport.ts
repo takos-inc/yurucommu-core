@@ -11,6 +11,7 @@ import { signRequest } from "../ap-signing.ts";
 import { isActorBlockedStrict } from "../blocklist.ts";
 import type { fetchWithTimeout } from "../federation-fetch.ts";
 import { isSafeRemoteUrl } from "../ssrf.ts";
+import { filterDeliveryAudience, type DeliveryAudience } from "./audience.ts";
 import { emitMetric } from "./metrics.ts";
 import { safeEndpointHost } from "./transformers.ts";
 
@@ -72,6 +73,7 @@ async function maybeShadowProbeInbox(
     endpointHost: string;
     sender: { apId: string; privateKeyPem: string };
     body: string;
+    audience: DeliveryAudience;
   },
   deliveryFetch: DeliveryFetch,
 ): Promise<void> {
@@ -109,6 +111,8 @@ async function maybeShadowProbeInbox(
     .get();
   const inbox = rep?.inbox;
   if (!inbox || !isSafeRemoteUrl(inbox)) return;
+  if (!(await filterDeliveryAudience(db, params.audience, [rep.apId])).length)
+    return;
   // Reuse current lifecycle/moderation authority. Unavailable authority throws
   // into the caller's best-effort probe catch, preserving primary success.
   if (

@@ -7,7 +7,6 @@ import type { IQueueMessage } from "../../runtime/queue.ts";
 import type { Database } from "../../../db/index.ts";
 import { and, eq, or, sql } from "drizzle-orm";
 import {
-  activities,
   communityMembers,
   follows,
   inbox as inboxTable,
@@ -45,6 +44,11 @@ import {
   getDeliveryFanoutState,
   resetDeliveryFanoutJob,
 } from "./fanout-outbox.ts";
+import {
+  filterDeliveryAudience,
+  loadDeliveryActivity,
+  type DeliveryAudience,
+} from "./audience.ts";
 
 const log = logger.child({ component: "delivery.batching" });
 
@@ -88,6 +92,7 @@ export async function enqueueFollowerEndpointDeliveries(
   activityId: string,
   followeeApId: string,
   startCursor: string | null = null,
+  audience: DeliveryAudience = null,
 ): Promise<{
   processed: number;
   capped: boolean;
@@ -123,8 +128,12 @@ export async function enqueueFollowerEndpointDeliveries(
 
     // Deduplicate within the page and drop local recipients (no remote
     // delivery needed for local followers).
-    const recipientApIds = [...new Set(page.map((f) => f.followerApId))].filter(
-      (apId) => !isLocal(apId, baseUrl),
+    const recipientApIds = await filterDeliveryAudience(
+      db,
+      audience,
+      [...new Set(page.map((f) => f.followerApId))].filter(
+        (apId) => !isLocal(apId, baseUrl),
+      ),
     );
 
     if (recipientApIds.length > 0) {
@@ -277,12 +286,8 @@ export async function processFanoutFollowers(
     message.ack();
     return;
   }
-  const activityExists = await db
-    .select({ apId: activities.apId })
-    .from(activities)
-    .where(eq(activities.apId, msg.activityId))
-    .get();
-  if (!activityExists) {
+  const activity = await loadDeliveryActivity(db, msg.activityId);
+  if (!activity) {
     await completeDeliveryFanoutJob(
       db,
       intent,
@@ -306,6 +311,7 @@ export async function processFanoutFollowers(
       msg.activityId,
       msg.followeeApId,
       msg.cursor ?? null,
+      activity.audience,
     );
 
   if (capped && nextCursor !== null) {
@@ -347,7 +353,8 @@ export async function processFanoutFollowers(
  *    endpoints and delivered like a normal remote fan-out.
  *
  * This keeps reach == community: a community post is delivered to community
- * members, never to the author's plain followers.
+ * members, never to the author's plain followers. The audience decision
+ * narrows both groups further: a private community has no followers.
  */
 export async function processFanoutCommunity(
   db: Database,
@@ -364,12 +371,8 @@ export async function processFanoutCommunity(
     return;
   }
 
-  const activityExists = await db
-    .select({ apId: activities.apId, actorApId: activities.actorApId })
-    .from(activities)
-    .where(eq(activities.apId, msg.activityId))
-    .get();
-  if (!activityExists) {
+  const activity = await loadDeliveryActivity(db, msg.activityId);
+  if (!activity) {
     await completeDeliveryFanoutJob(
       db,
       intent,
@@ -386,7 +389,7 @@ export async function processFanoutCommunity(
   }
   const queueEnv = env as QueueEnv;
 
-  const authorApId = activityExists.actorApId;
+  const { actorApId: authorApId, audience } = activity;
   const stage = msg.stage ?? "local_members";
   const cursor = msg.cursor ?? null;
   const enqueueContinuation = async (
@@ -418,9 +421,13 @@ export async function processFanoutCommunity(
       .where(and(...conditions))
       .orderBy(communityMembers.actorApId)
       .limit(FANOUT_FOLLOWER_PAGE_SIZE);
-    const localRecipients = page
-      .map((row) => row.actorApId)
-      .filter((apId) => isLocal(apId, baseUrl) && apId !== authorApId);
+    const localRecipients = await filterDeliveryAudience(
+      db,
+      audience,
+      page
+        .map((row) => row.actorApId)
+        .filter((apId) => isLocal(apId, baseUrl) && apId !== authorApId),
+    );
     if (localRecipients.length > 0) {
       const now = nowIso();
       const statements = insertMany(
@@ -480,8 +487,12 @@ export async function processFanoutCommunity(
     pageActorApIds = page.map((row) => row.actorApId);
   }
 
-  const remoteRecipients = [...new Set(pageActorApIds)].filter(
-    (apId) => !isLocal(apId, baseUrl) && apId !== authorApId,
+  const remoteRecipients = await filterDeliveryAudience(
+    db,
+    audience,
+    [...new Set(pageActorApIds)].filter(
+      (apId) => !isLocal(apId, baseUrl) && apId !== authorApId,
+    ),
   );
   if (remoteRecipients.length > 0) {
     // Announce-relay: remote recipients receive the Group's Announce (when

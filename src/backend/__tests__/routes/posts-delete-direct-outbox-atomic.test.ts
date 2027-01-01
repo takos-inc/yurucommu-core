@@ -182,7 +182,7 @@ for (const queue of ["absent", "failed"] as const) {
   });
 }
 
-test("direct Delete preserves safe reply-parent targeting while excluding local and collection recipients", async () => {
+test("direct Delete excludes an unaddressed reply parent, local and collection recipients", async () => {
   const f = await fixture({
     recipients: [
       BOB,
@@ -211,9 +211,7 @@ test("direct Delete preserves safe reply-parent targeting while excluding local 
     expect((await f.remove()).status).toBe(200);
     const after = await f.snapshot();
     expect(after.objects.map((row) => row.apId)).toEqual([parent]);
-    expect(after.intents.map((row) => row.recipientActorApId).sort()).toEqual(
-      [BOB, CAROL].sort(),
-    );
+    expect(after.intents.map((row) => row.recipientActorApId)).toEqual([BOB]);
     expect(after.fanouts).toHaveLength(0);
   } finally {
     f.client.close();

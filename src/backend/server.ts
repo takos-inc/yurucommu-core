@@ -36,6 +36,7 @@ import type {
 import { enqueuePendingDeliveryEndpointJobs } from "./lib/delivery/queue.ts";
 import { enqueuePendingDeliveryResolutionJobs } from "./lib/delivery/resolution-outbox.ts";
 import { enqueuePendingDeliveryFanoutJobs } from "./lib/delivery/fanout-outbox.ts";
+import { endRemoteFollowsOfPrivateCommunities } from "./lib/private-community-follows.ts";
 import { getDbSQLite } from "../db/index.ts";
 import { logger } from "./lib/logger.ts";
 import { createLocalQueue } from "./runtime/bun-delivery-queue.ts";
@@ -226,6 +227,7 @@ function startLocalDeliveryQueueReconciler(env: LocalServerEnv): void {
           resolutionJobs,
         });
       }
+      await endRemoteFollowsOfPrivateCommunities(env);
     } catch (error) {
       log.error("Local delivery queue reconciliation failed", {
         event: "server.local_delivery_queue.reconcile_failed",

@@ -301,7 +301,7 @@ test("cosmetic actor spelling preserves one community edge and sibling isolation
   expect(
     await canActorPostToInboundCommunity(db, REMOTE, {
       apId,
-      visibility: "private",
+      visibility: "public",
       postPolicy: "members",
     }),
   ).toBe(true);
@@ -668,10 +668,9 @@ test("a group Create never attaches an unrelated existing object with the same i
 
 test("a federated group-chat message in a PRIVATE community is read-gated (anon + non-member denied, local member allowed)", async () => {
   const db = await freshDb();
-  const apId = await insertCommunity(db, "vault", "open", {
-    visibility: "private",
-  });
-  await acceptMember(db, apId); // REMOTE is an accepted (remote) member
+  // The remote member wrote the message while the community was public.
+  const apId = await insertCommunity(db, "vault", "open");
+  await acceptMember(db, apId);
   await handleGroupCreate(
     ctx(db),
     groupCreate(apId, "secret member chat"),
@@ -679,6 +678,10 @@ test("a federated group-chat message in a PRIVATE community is read-gated (anon 
     REMOTE,
     APP_URL,
   );
+  await db
+    .update(communities)
+    .set({ visibility: "private" })
+    .where(eq(communities.apId, apId));
 
   const obj = await db
     .select({

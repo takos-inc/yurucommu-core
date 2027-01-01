@@ -185,6 +185,7 @@ export async function handleDeletePost(
       communityApId: objects.communityApId,
       toJson: objects.toJson,
       ccJson: objects.ccJson,
+      audienceJson: objects.audienceJson,
     })
     .from(objects)
     .where(
@@ -194,7 +195,7 @@ export async function handleDeletePost(
       ),
     )
     .get();
-  if (!post) {
+  if (!post || !(await deleteAuthorizedPost(db, c, actor, post, "deferred"))) {
     return c.json(
       {
         success: false,
@@ -203,8 +204,6 @@ export async function handleDeletePost(
       404,
     );
   }
-
-  await deleteAuthorizedPost(db, c, actor, post, "deferred");
 
   return c.json(ok({ deleted: true }));
 }

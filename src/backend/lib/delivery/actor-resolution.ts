@@ -1,8 +1,9 @@
 import { eq } from "drizzle-orm";
-import { activities, actorCache, type Database } from "../../../db/index.ts";
+import { actorCache, type Database } from "../../../db/index.ts";
 import type { IQueueMessage } from "../../runtime/queue.ts";
 import type { Env } from "../../types.ts";
 import { isActorBlockedStrict } from "../blocklist.ts";
+import { filterDeliveryAudience, loadDeliveryActivity } from "./audience.ts";
 import { chooseDeliveryEndpoint } from "./planner.ts";
 import {
   fetchAndUpsertActorCache,
@@ -80,18 +81,32 @@ export async function processResolveActor(
 
   // A projection cascade may delete the Activity while an old resolve message
   // remains in flight. Never recreate delivery work for a deleted Activity.
-  const activityExists = await db
-    .select({ apId: activities.apId })
-    .from(activities)
-    .where(eq(activities.apId, msg.activityId))
-    .get();
-  if (!activityExists) {
+  const activity = await loadDeliveryActivity(db, msg.activityId);
+  if (!activity) {
     if (managedClaim) {
       await completeDeliveryResolutionJob(
         db,
         managedClaim,
         "discarded",
         "activity_not_found",
+      );
+    }
+    message.ack();
+    return;
+  }
+
+  // Stop here rather than at the endpoint: a shared inbox job that failed for
+  // this recipient could not be used again for a co-recipient who is allowed.
+  const [allowed] = await filterDeliveryAudience(db, activity.audience, [
+    msg.recipientActorApId,
+  ]);
+  if (!allowed) {
+    if (managedClaim) {
+      await completeDeliveryResolutionJob(
+        db,
+        managedClaim,
+        "discarded",
+        "recipient_not_in_audience",
       );
     }
     message.ack();

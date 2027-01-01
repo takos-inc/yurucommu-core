@@ -16,7 +16,7 @@ import { isSafeRemoteUrl } from "../lib/ssrf.ts";
 import { enqueueDeliveryToActor } from "../lib/delivery/queue.ts";
 import { prepareDeliveryResolutionJobs } from "../lib/delivery/resolution-outbox.ts";
 import { isActorBlockedStrict } from "../lib/blocklist.ts";
-import { isTrustedRemoteActivityId } from "../lib/remote-activity-id.ts";
+import { peerFollowActivityId } from "../lib/remote-activity-id.ts";
 import {
   isUniqueConstraintError,
   parseJsonObject,
@@ -232,23 +232,7 @@ export async function resolvePeerFollowActivityId(
   } catch {
     return storedActivityApId;
   }
-  if (!rawJson) return storedActivityApId;
-  let wireId: string;
-  try {
-    const parsed: unknown = JSON.parse(rawJson);
-    const candidate =
-      parsed && typeof parsed === "object"
-        ? (parsed as { id?: unknown }).id
-        : undefined;
-    if (typeof candidate !== "string") return storedActivityApId;
-    wireId = candidate;
-  } catch {
-    return storedActivityApId;
-  }
-  if (!isTrustedRemoteActivityId(wireId, requesterApId)) {
-    return storedActivityApId;
-  }
-  return wireId;
+  return peerFollowActivityId(requesterApId, storedActivityApId, rawJson);
 }
 
 /**

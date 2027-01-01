@@ -21,7 +21,6 @@ import {
   type SQL,
 } from "drizzle-orm";
 import {
-  activities,
   affectedRowCount,
   actors,
   communities,
@@ -69,6 +68,11 @@ import {
   sendDlqMessage,
   sendQueueMessage,
 } from "./queue-transport.ts";
+import {
+  endpointHasDeliveryAudience,
+  filterDeliveryAudience,
+  loadDeliveryActivity,
+} from "./audience.ts";
 
 import {
   DELIVERY_HTTP_TIMEOUT_MS,
@@ -403,6 +407,13 @@ export async function processDeliverEndpoint(
       await failJob(db, job.id, "blocked_domain", message, ownership);
       return;
     }
+    const activity = await loadDeliveryActivity(db, job.activityApId);
+    if (!activity) {
+      await failJob(db, job.id, "activity_not_found", message, ownership);
+      return;
+    }
+    // The recipients are checked again here, whatever selected them: this is
+    // the last point before the activity is signed and sent.
     const firstRecipient = await db
       .select({ actorApId: deliveryEndpointRecipients.recipientActorApId })
       .from(deliveryEndpointRecipients)
@@ -411,8 +422,9 @@ export async function processDeliverEndpoint(
       .get();
     if (firstRecipient) {
       let hasUnblockedRecipient = false;
+      let hasAllowedRecipient = false;
       let cursor: string | null = null;
-      while (!hasUnblockedRecipient) {
+      while (!hasAllowedRecipient) {
         const page = await db
           .select({ actorApId: deliveryEndpointRecipients.recipientActorApId })
           .from(deliveryEndpointRecipients)
@@ -429,30 +441,35 @@ export async function processDeliverEndpoint(
         if (page.length === 0) break;
         const recipientIds = page.map((row) => row.actorApId);
         const blocked = await filterBlockedActorApIdsStrict(db, recipientIds);
-        if (recipientIds.some((id) => !blocked.has(id))) {
-          hasUnblockedRecipient = true;
-          break;
-        }
+        const unblocked = recipientIds.filter((id) => !blocked.has(id));
+        hasUnblockedRecipient ||= unblocked.length > 0;
+        hasAllowedRecipient =
+          (await filterDeliveryAudience(db, activity.audience, unblocked))
+            .length > 0;
+        if (hasAllowedRecipient) break;
         cursor = recipientIds[recipientIds.length - 1]!;
         if (page.length < 90) break;
       }
-      if (!hasUnblockedRecipient) {
-        await failJob(db, job.id, "blocked_actor", message, ownership);
+      if (!hasAllowedRecipient) {
+        await failJob(
+          db,
+          job.id,
+          hasUnblockedRecipient ? "recipient_not_in_audience" : "blocked_actor",
+          message,
+          ownership,
+        );
         return;
       }
-    }
-
-    const activity = await db
-      .select({
-        rawJson: activities.rawJson,
-        actorApId: activities.actorApId,
-        type: activities.type,
-      })
-      .from(activities)
-      .where(eq(activities.apId, job.activityApId))
-      .get();
-    if (!activity) {
-      await failJob(db, job.id, "activity_not_found", message, ownership);
+    } else if (
+      !(await endpointHasDeliveryAudience(db, activity.audience, endpoint))
+    ) {
+      await failJob(
+        db,
+        job.id,
+        "recipient_not_in_audience",
+        message,
+        ownership,
+      );
       return;
     }
 
@@ -550,6 +567,7 @@ export async function processDeliverEndpoint(
               endpointHost: host,
               sender,
               body,
+              audience: activity.audience,
             },
             deliveryFetch,
           );

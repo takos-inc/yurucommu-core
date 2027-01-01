@@ -20,7 +20,11 @@
 
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Database } from "../../db/index.ts";
-import { communities, communityMembers } from "../../db/index.ts";
+import {
+  communities,
+  communityMembers,
+  objectRecipients,
+} from "../../db/index.ts";
 import { objects } from "../../db/index.ts";
 import { safeJsonParse } from "./ap-ids.ts";
 import { chunkForInClause } from "./chunk.ts";
@@ -100,6 +104,29 @@ export function communityReadAdmissionSql(receipt: SQL, viewer: SQL): SQL {
 export function isAddressedToCommunity(obj: CommunityGateObject): boolean {
   const audience = safeJsonParse<unknown[]>(obj.audienceJson ?? "[]", []);
   return Array.isArray(audience) && audience.length > 0;
+}
+
+/**
+ * True for a message of a community's group chat. It is linked to the community
+ * only as a recipient; a community post carries `communityApId` instead.
+ */
+export async function isGroupChatMessage(
+  db: Database,
+  obj: { apId: string; communityApId: string | null },
+): Promise<boolean> {
+  if (obj.communityApId !== null) return false;
+  const row = await db
+    .select({ objectApId: objectRecipients.objectApId })
+    .from(objectRecipients)
+    .where(
+      and(
+        eq(objectRecipients.objectApId, obj.apId),
+        eq(objectRecipients.type, "audience"),
+      ),
+    )
+    .limit(1)
+    .get();
+  return Boolean(row);
 }
 
 /**

@@ -10,6 +10,7 @@ import { drainMediaBlobDeletionJobs } from "./lib/object-delete-cascade.ts";
 import { resumeAbandonedAccountDeletions } from "./lib/account-deletion-lifecycle.ts";
 import { drainSettledMediaUploadAttempts } from "./lib/media-upload-lifecycle.ts";
 import { claimExpiredStagedMedia } from "./lib/staged-media-retention.ts";
+import { endRemoteFollowsOfPrivateCommunities } from "./lib/private-community-follows.ts";
 
 export type YurucommuRetentionStep =
   | "account_deletions"
@@ -18,6 +19,7 @@ export type YurucommuRetentionStep =
   | "expired_stories"
   | "drained_tombstones"
   | "remote_actor_fetch_failures"
+  | "private_community_follows"
   | "delivery_fanout"
   | "delivery_endpoint"
   | "delivery_resolution"
@@ -31,6 +33,7 @@ export interface YurucommuRetentionResult {
   readonly expiredStories: number;
   readonly reapedTombstones: number;
   readonly reapedRemoteActorFetchFailures: number;
+  readonly endedPrivateCommunityFollows: number;
   readonly enqueuedDeliveryFanoutJobs: number;
   readonly enqueuedDeliveryEndpointJobs: number;
   readonly enqueuedDeliveryResolutionJobs: number;
@@ -60,6 +63,8 @@ export class YurucommuRetentionError extends Error {
  * handling:
  * - Story expiry uses the canonical object cascade and purges its media last.
  * - Tombstones remain until every Delete delivery has drained.
+ * - Remote follows of private communities are ended with a Reject, for at most
+ *   500 follows that the settings change itself did not finish.
  * - Federation delivery republishes pending follower/community fanout,
  *   due endpoint jobs, and unresolved-recipient outbox rows whose first Queue
  *   RPC or owning worker was lost.
@@ -97,6 +102,10 @@ export async function runYurucommuRetention(
   const reapedRemoteActorFetchFailures = await retentionStep(
     "remote_actor_fetch_failures",
     () => reapRemoteActorFetchFailures(env.DB_INSTANCE),
+  );
+  const endedPrivateCommunityFollows = await retentionStep(
+    "private_community_follows",
+    () => endRemoteFollowsOfPrivateCommunities(env),
   );
   const enqueuedDeliveryFanoutJobs = await retentionStep(
     "delivery_fanout",
@@ -136,6 +145,7 @@ export async function runYurucommuRetention(
     expiredStories,
     reapedTombstones,
     reapedRemoteActorFetchFailures,
+    endedPrivateCommunityFollows,
     enqueuedDeliveryFanoutJobs,
     enqueuedDeliveryEndpointJobs,
     enqueuedDeliveryResolutionJobs,

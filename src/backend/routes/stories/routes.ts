@@ -701,11 +701,11 @@ stories.post("/delete", async (c) => {
   if (!body.ap_id) return c.json({ error: "ap_id required" }, 400);
   const apId = body.ap_id;
 
-  // Verify ownership
+  // Verify ownership. Other objects have their own routes and another audience.
   const story = await db
     .select()
     .from(objects)
-    .where(eq(objects.apId, apId))
+    .where(and(eq(objects.apId, apId), eq(objects.type, "Story")))
     .get();
   if (!story) return c.json({ error: "Story not found" }, 404);
   if (story.attributedTo !== actor.ap_id) {

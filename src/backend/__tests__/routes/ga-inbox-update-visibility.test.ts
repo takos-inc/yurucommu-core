@@ -258,7 +258,8 @@ async function insertRemoteNote(
 async function seedCommunity(
   db: Database,
   name: string,
-  options: { remoteMember?: boolean } = {},
+  // An accepted remote Follow is a membership only in a public community.
+  options: { remoteMember?: boolean; visibility?: "public" } = {},
 ): Promise<string> {
   const apId = `${APP_URL}/ap/groups/${name}`;
   await db.insert(communities).values({
@@ -268,7 +269,7 @@ async function seedCommunity(
     inbox: `${apId}/inbox`,
     outbox: `${apId}/outbox`,
     followersUrl: `${apId}/followers`,
-    visibility: "private",
+    visibility: options.visibility ?? "private",
     joinPolicy: "approval",
     postPolicy: "members",
     publicKeyPem: "pub",
@@ -948,10 +949,11 @@ test("inbound public Create(Note) from a blocked actor is dropped at write time"
   expect(await reachRow(db, id)).toBeUndefined();
 });
 
-test("inbound Create preserves an authorized private-community audience and its read gate", async () => {
+test("inbound Create preserves an authorized community audience and its read gate", async () => {
   const db = await setup();
   const communityApId = await seedCommunity(db, "private-create", {
     remoteMember: true,
+    visibility: "public",
   });
   const id = "https://remote.example/objects/private-community-create";
   const create = parseActivity({
@@ -976,6 +978,10 @@ test("inbound Create preserves an authorized private-community audience and its 
     audienceJson: JSON.stringify([communityApId]),
     communityApId,
   });
+  await db
+    .update(communities)
+    .set({ visibility: "private" })
+    .where(eq(communities.apId, communityApId));
   expect(await getPostStatus(db, null, id)).toBe(404);
   expect(await getPostStatus(db, fakeActor(LOCAL_BOB, "bob"), id)).toBe(200);
 });
@@ -1071,6 +1077,7 @@ test("content-only Update(Note) rechecks retained community membership", async (
   const db = await setup();
   const communityApId = await seedCommunity(db, "private-retained-update", {
     remoteMember: true,
+    visibility: "public",
   });
   const id = "https://remote.example/objects/private-retained-update";
   await insertRemoteNote(db, id, {
@@ -1101,6 +1108,7 @@ test("content-only Update(Note) keeps working while retained community authority
   const db = await setup();
   const communityApId = await seedCommunity(db, "private-retained-authorized", {
     remoteMember: true,
+    visibility: "public",
   });
   const id = "https://remote.example/objects/private-retained-authorized";
   await insertRemoteNote(db, id, {

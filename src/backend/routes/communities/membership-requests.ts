@@ -10,6 +10,7 @@ import {
 import type { Env, Variables } from "../../types.ts";
 import { prepareUnbanMemberStatement } from "../../lib/community-bans.ts";
 import { formatUsername, isLocal } from "../../lib/ap-ids.ts";
+import { communityRequiresMembership } from "../../lib/community-visibility.ts";
 import {
   isActorBlockedStrict,
   operatorActorNotBlockedSql,
@@ -175,6 +176,22 @@ function decideJoinRequest(decision: "accept" | "reject") {
     const now = new Date().toISOString();
     const localAccept =
       decision === "accept" && isLocal(body.actor_ap_id, c.env.APP_URL);
+    if (decision === "accept" && !localAccept) {
+      const current = await db
+        .select({ visibility: communities.visibility })
+        .from(communities)
+        .where(eq(communities.apId, community.apId))
+        .get();
+      if (communityRequiresMembership(current?.visibility)) {
+        return c.json(
+          {
+            error: "A private community cannot have members on other servers",
+            code: "REMOTE_MEMBER_NOT_SUPPORTED",
+          },
+          409,
+        );
+      }
+    }
     let statements: D1Statement[];
     let preparedResponse: Awaited<ReturnType<typeof prepareResponseIfRemote>> =
       null;
