@@ -184,6 +184,27 @@ test("Bun startup can replay a published fanout and final processing makes it te
   expect(harness.sent).toEqual([]);
 });
 
+test("a fanout whose Queue message was lost is sent again after 30 minutes", async () => {
+  const { db } = await createTestDb();
+  await seedActivity(db);
+  const harness = queueHarness();
+  const env = envWith(db, harness.queue);
+  await enqueueFanoutToFollowers(env, ACTIVITY_ID, FOLLOWEE_ID);
+  harness.sent.length = 0;
+
+  const later = (minutes: number) => new Date(Date.now() + minutes * 60_000);
+  expect(await enqueuePendingDeliveryFanoutJobs(env, {}, later(29))).toBe(0);
+  expect(harness.sent).toEqual([]);
+  expect(await enqueuePendingDeliveryFanoutJobs(env, {}, later(31))).toBe(1);
+  expect(harness.sent).toHaveLength(1);
+  expect(await db.select().from(deliveryFanouts).get()).toMatchObject({
+    status: "published",
+    publications: 2,
+  });
+  // The second wakeup has its own 30 minutes.
+  expect(await enqueuePendingDeliveryFanoutJobs(env)).toBe(0);
+});
+
 test("a stale fanout wakeup for a deleted Activity is acknowledged without recreating work", async () => {
   const { db } = await createTestDb();
   const harness = queueHarness();

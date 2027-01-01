@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lte, or, sql } from "drizzle-orm";
 
 import {
   affectedRowCount,
@@ -16,6 +16,11 @@ import type {
 import { sha256Hex } from "./transformers.ts";
 
 const OUTBOX_SCAN_LIMIT = 50;
+/**
+ * A wakeup that was sent this long ago and finished nothing is taken for lost.
+ * A second one is harmless: each endpoint delivery has one deterministic row.
+ */
+const STALE_PUBLISHED_MS = 30 * 60 * 1000;
 const TERMINAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const TERMINAL_PURGE_LIMIT = 50;
 const TERMINAL_STATUSES = ["completed", "failed", "discarded"] as const;
@@ -212,16 +217,21 @@ export async function enqueueDeliveryFanoutJob(
   return 1;
 }
 
-/** Recover pending fanout wakeups; Bun startup may also replay published rows. */
+/**
+ * Recover pending fanout wakeups, and those whose Queue message was lost. Bun
+ * startup replays every published row, because its queue is in memory.
+ */
 export async function enqueuePendingDeliveryFanoutJobs(
   env: Env,
   options: { readonly includePublished?: boolean } = {},
+  nowDate = new Date(),
 ): Promise<number> {
   await purgeTerminalDeliveryFanoutJobs(env.DB_INSTANCE);
   if (!env.DELIVERY_QUEUE || !env.DELIVERY_DLQ) return 0;
-  const statuses = options.includePublished
-    ? ["pending", "published"]
-    : ["pending"];
+  const staleBefore = new Date(
+    nowDate.getTime() - STALE_PUBLISHED_MS,
+  ).toISOString();
+  const published = eq(deliveryFanouts.status, "published");
   const rows = await env.DB_INSTANCE.select({
     id: deliveryFanouts.id,
     activityApId: deliveryFanouts.activityApId,
@@ -230,7 +240,14 @@ export async function enqueuePendingDeliveryFanoutJobs(
     announceActivityApId: deliveryFanouts.announceActivityApId,
   })
     .from(deliveryFanouts)
-    .where(inArray(deliveryFanouts.status, statuses))
+    .where(
+      or(
+        eq(deliveryFanouts.status, "pending"),
+        options.includePublished
+          ? published
+          : and(published, lte(deliveryFanouts.updatedAt, staleBefore)),
+      ),
+    )
     .orderBy(asc(deliveryFanouts.createdAt))
     .limit(OUTBOX_SCAN_LIMIT);
   return await publishRows(env.DB_INSTANCE, env.DELIVERY_QUEUE, rows);
