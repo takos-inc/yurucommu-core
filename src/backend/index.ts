@@ -43,6 +43,7 @@ import { logger } from "./lib/logger.ts";
 
 const log = logger.child({ component: "backend.index" });
 import { mountRequestOutboxSweep } from "./runtime/request-outbox-sweep.ts";
+import { tryRegisterWaitUntil } from "./runtime/wait-until.ts";
 import {
   type BackendPluginContextV1,
   type CreateYurucommuBackendAppOptionsV1,
@@ -486,6 +487,22 @@ export function createYurucommuBackendApp(
     }
   }
 
+  // First of all. Requests share work, such as one read of a remote actor's
+  // key. The Workers runtime drops the work of a client that disconnects; for
+  // the other requests it would never settle. So a request goes on until it
+  // has its answer, also after its client has left.
+  app.use("*", (c, next) => {
+    const answer = next();
+    tryRegisterWaitUntil(
+      {
+        get executionCtx() {
+          return c.executionCtx;
+        },
+      },
+      answer.catch(() => {}),
+    );
+    return answer;
+  });
   // Before the readiness probes, because they report on APP_URL and the
   // `.well-known` discovery documents publish it. Reads no body and consults no
   // route, so it does not weaken the body-cap ordering below.
