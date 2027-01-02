@@ -82,6 +82,25 @@ test("validateOverlays allows one Question but rejects two (the vote system supp
   expect(res.error).toContain("at most one Question");
 });
 
+test("validateOverlays stores only web addresses as story links", () => {
+  const link = (href: string) =>
+    validateOverlays([
+      { type: "Link", href, position: { x: 0, y: 0, width: 1, height: 1 } },
+    ]);
+  expect(link("https://example.com/a?b=c")).toEqual({ valid: true });
+  expect(link("http://example.com/")).toEqual({ valid: true });
+  for (const href of [
+    "javascript:alert(1)",
+    "data:text/html,x",
+    "file:///etc/hosts",
+    "/relative",
+  ])
+    expect(link(href)).toEqual({
+      valid: false,
+      error: "overlay[0].href is invalid URL",
+    });
+});
+
 test("boundInboundContent truncates remote content to the local ceiling", () => {
   const long = "a".repeat(MAX_POST_CONTENT_LENGTH + 500);
   expect(boundInboundContent(long).length).toBe(MAX_POST_CONTENT_LENGTH);

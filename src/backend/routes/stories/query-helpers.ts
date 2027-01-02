@@ -260,9 +260,9 @@ export function validateOverlays(overlays: unknown[]): {
       if (typeof overlay.href !== "string" || overlay.href === "") {
         return { valid: false, error: `overlay[${i}].href is required` };
       }
-      try {
-        new URL(overlay.href);
-      } catch {
+      // Viewers open this link, so only web addresses are stored.
+      const scheme = URL.parse(overlay.href)?.protocol;
+      if (scheme !== "https:" && scheme !== "http:") {
         return { valid: false, error: `overlay[${i}].href is invalid URL` };
       }
     }
