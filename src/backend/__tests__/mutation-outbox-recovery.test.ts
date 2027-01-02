@@ -229,8 +229,9 @@ test("apps sharing a database defer the same sweep and recover rows created in f
       expect((await fetch()).status).toBe(204);
       await started.promise;
       expect((await fetch(otherApp)).status).toBe(204);
-      expect(pending).toHaveLength(2);
-      expect(pending[1]).toBe(pending[0]);
+      // Each request keeps itself, and both keep the one sweep.
+      expect(pending).toHaveLength(4);
+      expect(new Set(pending).size).toBe(3);
     } finally {
       gate.resolve();
       await Promise.all(pending);

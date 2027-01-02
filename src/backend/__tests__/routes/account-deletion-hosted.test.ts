@@ -453,8 +453,9 @@ test("a deletion waits for a deploy that is still writing", async () => {
   });
   try {
     await writing.promise;
-    // The runtime finishes the deploy even if its client goes away.
-    expect(background).toHaveLength(1);
+    // The runtime finishes the request and its deploy even if the client
+    // goes away.
+    expect(background).toHaveLength(2);
     expect(await deleteAccount(media.store)).toBe(409);
     await expectReserved(db);
   } finally {
